@@ -1,4 +1,4 @@
-import { createKVStore, type KVStore } from '@hanskristoffer/nitro-kit'
+import { createKVStore, isNitroRuntimeAvailable, type KVStore } from '@hanskristoffer/nitro-kit'
 import type { CalibrationPoint } from 'app-dartcamera'
 
 export interface SavedCalibration {
@@ -11,6 +11,9 @@ export interface SavedCalibration {
 let storeInstance: KVStore | null = null
 
 function getStore(): KVStore {
+  if (!isNitroRuntimeAvailable()) {
+    return createKVStore('nitro-darts-calibration')
+  }
   if (!storeInstance) {
     storeInstance = createKVStore('nitro-darts-calibration')
   }

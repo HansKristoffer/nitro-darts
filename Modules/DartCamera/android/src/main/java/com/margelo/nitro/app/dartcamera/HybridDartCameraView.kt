@@ -64,13 +64,13 @@ class HybridDartCameraView private constructor(
   override fun saveVisitPhoto(caption: String, metadataJson: String): Promise<Boolean> =
     Promise.resolved(false)
 
-  override val view: View
-    get() = placeholderView
+  init {
+    nativeState.bind(this)
+  }
 
   companion object : HybridDartCameraViewSpec.Companion {
     override fun constructor(): HybridDartCameraView {
-      val context = AndroidHost.currentActivity() ?: AndroidHost.applicationContext()
-      val view = View(context).apply { setBackgroundColor(Color.BLACK) }
+      val view = View(AndroidHost.context).apply { setBackgroundColor(Color.BLACK) }
       return HybridDartCameraView(view, ViewState(view))
     }
   }
