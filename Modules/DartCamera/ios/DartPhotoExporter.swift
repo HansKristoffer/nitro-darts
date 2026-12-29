@@ -102,6 +102,16 @@ internal enum DartPhotoExporter {
     return data as Data
   }
 
+  static func trainingPNG(_ frame: DartFrameBuffer) throws -> Data {
+    let output = NSMutableData()
+    guard let image = makeCGImage(from: frame),
+      let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil)
+    else { throw CocoaError(.fileWriteUnknown) }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+    return output as Data
+  }
+
   private static func makeCGImage(from frame: DartFrameBuffer) -> CGImage? {
     let width = frame.width
     let height = frame.height

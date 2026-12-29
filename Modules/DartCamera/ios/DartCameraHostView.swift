@@ -18,10 +18,38 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   private let sessionQueue = DispatchQueue(label: "com.nitrodarts.camera.session")
   private let videoQueue = DispatchQueue(label: "com.nitrodarts.camera.vision")
   private let engine = DartVisionEngine()
+  private var brioPose: DartPoseModel?
+  private func selectPoseModel() {
+    engine.poseModel = videoCameraState.deviceName.localizedCaseInsensitiveContains("brio") ? brioPose : nil
+  }
 
+  private struct CameraStateSnapshot: Sendable {
+    let deviceId: String
+    let deviceName: String
+    let isExternal: Bool
+    let isExposureLocked: Bool
+    let isFocusLocked: Bool
+  }
+
+  // Owned by sessionQueue
   private var currentDevice: AVCaptureDevice?
   private var currentInput: AVCaptureDeviceInput?
   private var videoOutput: AVCaptureVideoDataOutput?
+  private var sessionLockIntent: Bool = true
+  private var sessionWarmupUntil: TimeInterval = 0
+  private var sessionExposureLocked = false
+  private var sessionFocusLocked = false
+  private var pendingControlLockWorkItem: DispatchWorkItem?
+
+  // Owned by videoQueue (published via immutable snapshot from sessionQueue)
+  private var videoCameraState = CameraStateSnapshot(
+    deviceId: "",
+    deviceName: "No Camera",
+    isExternal: false,
+    isExposureLocked: false,
+    isFocusLocked: false
+  )
+
   private var connectObserver: NSObjectProtocol?
   private var disconnectObserver: NSObjectProtocol?
   private var orientationObserver: NSObjectProtocol?
@@ -29,10 +57,9 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   private var previewRotationObservation: NSKeyValueObservation?
   private var overlayResyncWorkItem: DispatchWorkItem?
   private var cachedHomography: DartHomography?
+  private var overlayFrameSize = CGSize.zero
   private var cachedMarkers: [DartVisionMarker] = []
 
-  private var isExposureLocked = false
-  private var isFocusLocked = false
   private var frameCountWindow = 0
   private var fpsWindowStart: TimeInterval = 0
   private var measuredFps: Double = 0
@@ -62,6 +89,40 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     didSet {
       guard lockCameraControls != oldValue else { return }
       applyCurrentControlLock()
+    }
+  }
+
+  private lazy var trainingStore = DartTrainingStore(
+    root: URL.documentsDirectory.appendingPathComponent("Training")
+  ) { [weak self] message in
+    DispatchQueue.main.async { [weak self] in self?.onCameraError?.callAndForget(message) }
+  }
+
+  var collectTrainingData = false {
+    didSet {
+      let enabled = collectTrainingData
+      videoQueue.async { [weak self] in
+        guard let self else { return }
+        if enabled {
+          self.engine.onTrainingExample = { [weak self] example in
+            guard let self else { return }
+            let camera = self.videoCameraState
+            self.trainingStore.capture(example, camera: camera.deviceName, settings: [
+              "fps": self.measuredFps, "exposureLocked": camera.isExposureLocked ? 1 : 0,
+              "focusLocked": camera.isFocusLocked ? 1 : 0
+            ], encode: DartPhotoExporter.trainingPNG)
+          }
+        } else {
+          self.engine.onTrainingExample = nil
+        }
+      }
+    }
+  }
+
+  func recordCorrection(dartId: Double, label: String) {
+    videoQueue.async { [weak self] in
+      guard let self, self.engine.onTrainingExample != nil else { return }
+      self.trainingStore.correct(id: dartId, label: label)
     }
   }
 
@@ -121,6 +182,23 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     addGestureRecognizer(tap)
 
     observeCameraHotplug()
+
+    // Load and compile CoreML model off the main thread (~800ms cold on device),
+    // then publish to videoQueue where DartVisionEngine runs.
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let detector = DartCoreMLTipDetector()
+      #if SWIFT_PACKAGE
+      let bundle = Bundle.module
+      #else
+      let bundle = Bundle.main
+      #endif
+      let pose = bundle.url(forResource: "BrioPose", withExtension: "json").flatMap(DartPoseModel.load)
+      self?.videoQueue.async { [weak self] in
+        self?.brioPose = pose
+        self?.selectPoseModel()
+        if detector.isReady { self?.engine.mlTipDetector = detector }
+      }
+    }
   }
 
   required init?(coder: NSCoder) {
@@ -130,6 +208,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   deinit {
     previewRotationObservation?.invalidate()
     overlayResyncWorkItem?.cancel()
+    pendingControlLockWorkItem?.cancel()
     if let connectObserver {
       NotificationCenter.default.removeObserver(connectObserver)
     }
@@ -267,13 +346,25 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     completion: @escaping (Bool) -> Void
   ) {
     videoQueue.async { [weak self] in
-      guard let self, let snapshot = self.engine.snapshotForPhotoExport() else {
+      guard let self else {
+        completion(false)
+        return
+      }
+      let snapshot: DartFrameBuffer?
+      if metadataJson.contains("\"debug_live\"") {
+        snapshot = self.engine.currentFrameForPhotoExport()
+      } else if metadataJson.contains("\"debug_empty\"") {
+        snapshot = self.engine.emptyReferenceForPhotoExport()
+      } else {
+        snapshot = self.engine.snapshotForPhotoExport()
+      }
+      guard let frame = snapshot else {
         completion(false)
         return
       }
       DispatchQueue.global(qos: .userInitiated).async {
         DartPhotoExporter.saveVisitPhoto(
-          frame: snapshot,
+          frame: frame,
           caption: caption,
           metadataJson: metadataJson,
           completion: completion
@@ -392,14 +483,25 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       }
       self.session.commitConfiguration()
 
-      let lockState = CameraDeviceDiscovery.applyControlLock(device: device, locked: shouldLock)
-      self.isExposureLocked = lockState.exposureLocked
-      self.isFocusLocked = lockState.focusLocked
+      // Always let auto-exposure/focus/WB meter AFTER starting the session.
+      // Locking before startRunning() freezes USB-C and iPad cameras at pitch-dark initial exposure.
+      self.sessionLockIntent = shouldLock
+      self.pendingControlLockWorkItem?.cancel()
+      self.pendingControlLockWorkItem = nil
+      _ = CameraDeviceDiscovery.applyControlLock(device: device, locked: false)
+      self.sessionExposureLocked = false
+      self.sessionFocusLocked = false
 
       if shouldRun && !self.session.isRunning {
         self.session.startRunning()
+        self.sessionWarmupUntil = CACurrentMediaTime() + 1.5
       } else if !shouldRun && self.session.isRunning {
         self.session.stopRunning()
+      }
+
+      self.publishCameraStateOnSessionQueue()
+      if shouldRun && self.sessionLockIntent {
+        self.scheduleControlLockAfterWarmup(for: device, attempt: 0)
       }
 
       DispatchQueue.main.async { [weak self] in
@@ -417,12 +519,29 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
   private func updateSessionRunningState() {
     let shouldRun = wantsRunning
+    let shouldLock = lockCameraControls
     sessionQueue.async { [weak self] in
       guard let self else { return }
+      self.sessionLockIntent = shouldLock
       if shouldRun && !self.session.isRunning {
+        self.pendingControlLockWorkItem?.cancel()
+        self.pendingControlLockWorkItem = nil
+        if let device = self.currentDevice {
+          _ = CameraDeviceDiscovery.applyControlLock(device: device, locked: false)
+          self.sessionExposureLocked = false
+          self.sessionFocusLocked = false
+        }
         self.session.startRunning()
+        self.sessionWarmupUntil = CACurrentMediaTime() + 1.5
+        self.publishCameraStateOnSessionQueue()
+        if let device = self.currentDevice, self.sessionLockIntent {
+          self.scheduleControlLockAfterWarmup(for: device, attempt: 0)
+        }
       } else if !shouldRun && self.session.isRunning {
+        self.pendingControlLockWorkItem?.cancel()
+        self.pendingControlLockWorkItem = nil
         self.session.stopRunning()
+        self.publishCameraStateOnSessionQueue()
       }
     }
   }
@@ -431,10 +550,59 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     let shouldLock = lockCameraControls
     sessionQueue.async { [weak self] in
       guard let self, let device = self.currentDevice else { return }
+      self.sessionLockIntent = shouldLock
+      self.pendingControlLockWorkItem?.cancel()
+      self.pendingControlLockWorkItem = nil
+      if shouldLock && self.session.isRunning && CACurrentMediaTime() < self.sessionWarmupUntil {
+        self.scheduleControlLockAfterWarmup(for: device, attempt: 0)
+        return
+      }
       let lockState = CameraDeviceDiscovery.applyControlLock(device: device, locked: shouldLock)
-      self.isExposureLocked = lockState.exposureLocked
-      self.isFocusLocked = lockState.focusLocked
+      self.sessionExposureLocked = lockState.exposureLocked
+      self.sessionFocusLocked = lockState.focusLocked
+      self.publishCameraStateOnSessionQueue()
     }
+  }
+
+  private func publishCameraStateOnSessionQueue() {
+    let dev = currentDevice
+    let snapshot = CameraStateSnapshot(
+      deviceId: dev?.uniqueID ?? "",
+      deviceName: dev?.localizedName ?? "No Camera",
+      isExternal: dev.map { CameraDeviceDiscovery.isExternalDevice($0) } ?? false,
+      isExposureLocked: sessionExposureLocked,
+      isFocusLocked: sessionFocusLocked
+    )
+    videoQueue.async { [weak self] in
+      self?.videoCameraState = snapshot
+      self?.selectPoseModel()
+    }
+  }
+
+  /// Waits for auto-exposure, focus, and white balance to converge after session startup
+  /// before locking camera controls, preventing dark/underexposed captures.
+  private func scheduleControlLockAfterWarmup(for device: AVCaptureDevice, attempt: Int) {
+    pendingControlLockWorkItem?.cancel()
+    let remainingWarmup = max(0.0, sessionWarmupUntil - CACurrentMediaTime())
+    let delay: TimeInterval = attempt == 0 ? max(0.35, remainingWarmup) : 0.35
+    let item = DispatchWorkItem { [weak self] in
+      guard let self, self.currentDevice?.uniqueID == device.uniqueID else { return }
+      guard self.session.isRunning, self.sessionLockIntent else { return }
+      let stillAdjusting =
+        device.isAdjustingExposure
+        || device.isAdjustingFocus
+        || device.isAdjustingWhiteBalance
+      if stillAdjusting && attempt < 6 {
+        self.scheduleControlLockAfterWarmup(for: device, attempt: attempt + 1)
+        return
+      }
+      let lockState = CameraDeviceDiscovery.applyControlLock(device: device, locked: true)
+      self.sessionExposureLocked = lockState.exposureLocked
+      self.sessionFocusLocked = lockState.focusLocked
+      self.publishCameraStateOnSessionQueue()
+    }
+    pendingControlLockWorkItem = item
+    sessionQueue.asyncAfter(deadline: .now() + delay, execute: item)
   }
 
   @available(iOS 17.0, *)
@@ -498,6 +666,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       previewLayer: previewLayer,
       homography: cachedHomography,
       markers: cachedMarkers,
+      frameSize: overlayFrameSize,
       visible: showOverlay
     )
     CATransaction.commit()
@@ -522,10 +691,12 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     videoQueue.async { [weak self] in
       guard let self else { return }
       let homography = self.engine.homography
-      let markers = self.engine.markers
+      let markers = self.engine.visibleMarkers
+      let size = CGSize(width: self.currentResolutionW, height: self.currentResolutionH)
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.cachedHomography = homography
+        self.overlayFrameSize = size
         self.cachedMarkers = markers
         self.redrawOverlaySynchronously()
       }
@@ -563,6 +734,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
     guard let frame = DartCameraFrame(pixelBuffer) else { return }
     let wasCalibrated = engine.homography != nil
+    let visibleBefore = engine.visibleCount
     let result = engine.processFrame(frame, timestamp: now)
     if wasCalibrated && engine.homography == nil { refreshOverlayOnMain() }
 
@@ -578,8 +750,11 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       DispatchQueue.main.async { [weak self] in
         self?.onDartDetected?.callAndForget(detected.hit)
       }
-    } else if result.boardCleared {
+    } else if result.boardCleared || visibleBefore != engine.visibleCount {
       refreshOverlayOnMain()
+      // Partial pulls and manually advanced visits only change the overlay.
+    }
+    if result.boardCleared {
       DispatchQueue.main.async { [weak self] in
         self?.onBoardCleared?.callAndForget(())
       }
@@ -587,21 +762,21 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
     if now - lastStatsEmitTime >= 0.2 {
       lastStatsEmitTime = now
-      let dev = currentDevice
+      let cam = videoCameraState
       let stats = CameraDebugStats(
         fps: measuredFps,
         motionScore: engine.lastMotionScore,
         diffPixels: Double(engine.lastDiffPixels),
         detectorState: engine.detectorState,
-        activeCameraId: dev?.uniqueID ?? "",
-        activeCameraName: dev?.localizedName ?? "No Camera",
-        activeCameraIsExternal: dev.map { CameraDeviceDiscovery.isExternalDevice($0) } ?? false,
+        activeCameraId: cam.deviceId,
+        activeCameraName: cam.deviceName,
+        activeCameraIsExternal: cam.isExternal,
         resolutionWidth: Double(currentResolutionW),
         resolutionHeight: Double(currentResolutionH),
         isCalibrated: engine.homography != nil,
         hasReference: engine.emptyReference != nil,
-        isExposureLocked: isExposureLocked,
-        isFocusLocked: isFocusLocked
+        isExposureLocked: cam.isExposureLocked,
+        isFocusLocked: cam.isFocusLocked
       )
       DispatchQueue.main.async { [weak self] in
         self?.onDebugStats?.callAndForget(stats)

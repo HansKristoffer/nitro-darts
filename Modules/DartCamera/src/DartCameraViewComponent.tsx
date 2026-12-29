@@ -11,6 +11,7 @@ export interface DartCameraSurfaceProps extends SharedViewProps {
   ref?: Ref<NativeDartCameraView>
   deviceId?: string
   running?: boolean
+  collectTrainingData?: boolean
   autoDetectEnabled?: boolean
   autoRealignEnabled?: boolean
   showOverlay?: boolean
@@ -65,6 +66,9 @@ function getDartCameraHost(): DartCameraHost | null {
     running: (view, value) => {
       view.running = value ?? true
     },
+    collectTrainingData: (view, value) => {
+      view.collectTrainingData = value ?? false
+    },
     autoDetectEnabled: (view, value) => {
       view.autoDetectEnabled = value ?? true
     },
@@ -110,6 +114,7 @@ export function DartCameraSurface({
   ref,
   deviceId = '',
   running = true,
+  collectTrainingData = false,
   autoDetectEnabled = true,
   autoRealignEnabled = true,
   showOverlay = true,
@@ -132,6 +137,7 @@ export function DartCameraSurface({
       ref={ref}
       deviceId={deviceId}
       running={running}
+      collectTrainingData={collectTrainingData}
       autoDetectEnabled={autoDetectEnabled}
       autoRealignEnabled={autoRealignEnabled}
       showOverlay={showOverlay}

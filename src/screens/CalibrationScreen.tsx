@@ -145,7 +145,7 @@ export function CalibrationScreen({
             />
           </View>
 
-          {/* Active 4-Wire Calibration Guide */}
+          {/* Active 4-Wire Calibration Guide or Auto-Rings Tap-20 Orientation */}
           {currentStep ? (
             <View className="flex flex-col rounded-2xl bg-warning-soft border-2 border-warning p-4 gap-2">
               <View className="flex flex-row items-center justify-between">
@@ -162,6 +162,25 @@ export function CalibrationScreen({
                 Wire {currentStep.wireLabel}
               </Text>
               <Text className="text-foreground text-xs">{currentStep.hint}</Text>
+            </View>
+          ) : camera.orienting20 ? (
+            <View className="flex flex-col rounded-2xl bg-warning-soft border-2 border-warning p-4 gap-2">
+              <View className="flex flex-row items-center justify-between">
+                <Text numberOfLines={1} className="text-warning text-xs font-bold uppercase">
+                  1-Tap Orientation
+                </Text>
+                <Pressable onPress={camera.cancelOrient20} className="btn-press px-2 py-0.5">
+                  <Text numberOfLines={1} className="text-warning text-xs font-semibold">
+                    Keep as-is
+                  </Text>
+                </Pressable>
+              </View>
+              <Text numberOfLines={1} className="text-foreground text-xl font-bold font-mono">
+                Tap the 20 Bed
+              </Text>
+              <Text className="text-foreground text-xs">
+                Tap anywhere inside the 20 sector on the live video to lock rotation.
+              </Text>
             </View>
           ) : null}
 
@@ -235,6 +254,20 @@ export function CalibrationScreen({
                 value={camera.autoSaveFixes}
                 tintColor="#ffdc37"
                 onValueChange={(v) => camera.setAutoSaveFixes(v)}
+              />
+            </View>
+
+            <View className="flex flex-row items-center justify-between rounded-xl bg-surface border border-border px-3 py-2">
+              <View className="flex-1">
+                <Text className="text-foreground text-xs font-semibold">Collect Training Examples</Text>
+                <Text className="text-muted text-xs">
+                  Save each throw, board motion and corrections locally in Files · 512 MB limit
+                </Text>
+              </View>
+              <SwitchView
+                value={camera.collectTrainingData}
+                tintColor="#63dfff"
+                onValueChange={camera.setCollectTrainingData}
               />
             </View>
 
@@ -344,6 +377,27 @@ export function CalibrationScreen({
                     size="sm"
                     label="Reset Visit"
                     onPress={camera.resetCameraVisit}
+                    className="flex-1"
+                  />
+                </View>
+
+                <View className="flex flex-row gap-2">
+                  <ActionButton
+                    size="sm"
+                    label={camera.savingPhoto ? 'Saving…' : 'Save Live Frame'}
+                    icon="photo.badge.arrow.down"
+                    variant="cyan"
+                    disabled={camera.savingPhoto || camera.stats.resolutionWidth === 0}
+                    onPress={() => void camera.saveDebugPhoto('live')}
+                    className="flex-1"
+                  />
+                  <ActionButton
+                    size="sm"
+                    label="Save Empty Ref"
+                    icon="photo"
+                    variant="secondary"
+                    disabled={camera.savingPhoto || !camera.stats.hasReference}
+                    onPress={() => void camera.saveDebugPhoto('empty')}
                     className="flex-1"
                   />
                 </View>

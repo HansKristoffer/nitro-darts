@@ -12,7 +12,7 @@ import {
   loadCameraCalibration,
   saveCameraCalibration,
 } from '~/darts/calibrationStorage'
-import { CALIBRATION_WIRE_STEPS } from '~/darts/scoring'
+import { CALIBRATION_WIRE_STEPS, rotateCalibrationAnchors } from '~/darts/scoring'
 import {
   buildEvalPhotoPayloadFromDarts,
   type EvalDartEntry,
@@ -52,6 +52,8 @@ export interface DartCameraController {
   setAutoRealignEnabled: (v: boolean | ((prev: boolean) => boolean)) => void
   lockControls: boolean
   setLockControls: (v: boolean | ((prev: boolean) => boolean)) => void
+  collectTrainingData: boolean
+  setCollectTrainingData: (value: boolean) => void
   autoSaveFixes: boolean
   setAutoSaveFixes: (v: boolean | ((prev: boolean) => boolean)) => void
   diffThreshold: number
@@ -59,9 +61,11 @@ export interface DartCameraController {
   motionThreshold: number
   setMotionThreshold: (v: number | ((prev: number) => number)) => void
   calibrating: boolean
+  orienting20: boolean
   calibrationDraft: CalibrationPoint[]
   startManualCalibration: () => void
   cancelCalibration: () => void
+  cancelOrient20: () => void
   runAutoCalibrate: () => Promise<void>
   runCaptureReference: () => Promise<boolean>
   runDetectNow: () => Promise<boolean>
@@ -78,6 +82,7 @@ export interface DartCameraController {
     gameMode?: string
     playerName?: string
   }) => Promise<boolean>
+  saveDebugPhoto: (kind: 'live' | 'empty') => Promise<boolean>
   handleTapPoint: (normX: number, normY: number) => void
   handleCalibrationUpdated: (points: CalibrationPoint[], driftPx: number) => void
   handleDebugStats: (next: CameraDebugStats) => void
@@ -100,11 +105,13 @@ export function useDartCameraController(): DartCameraController {
   const [autoDetectPref, setAutoDetectPref] = useState<boolean>(true)
   const [autoRealignEnabled, setAutoRealignEnabled] = useState<boolean>(true)
   const [lockControls, setLockControls] = useState<boolean>(true)
+  const [collectTrainingData, setCollectTrainingData] = useState(false)
   const [autoSaveFixes, setAutoSaveFixes] = useState<boolean>(true)
   const [diffThreshold, setDiffThreshold] = useState<number>(28)
   const [motionThreshold, setMotionThreshold] = useState<number>(0.015)
 
   const [calibrating, setCalibrating] = useState<boolean>(false)
+  const [orienting20, setOrienting20] = useState<boolean>(false)
   const [calibrationDraft, setCalibrationDraft] = useState<CalibrationPoint[]>([])
   const [savingPhoto, setSavingPhoto] = useState<boolean>(false)
   const [savedPhotoCount, setSavedPhotoCount] = useState<number>(0)
@@ -186,6 +193,7 @@ export function useDartCameraController(): DartCameraController {
 
   const handleCalibrationUpdated = useCallback(
     (points: CalibrationPoint[], driftPx: number) => {
+      if (orienting20) return
       if (points.length === 4 && (stats.activeCameraId || stats.activeCameraName)) {
         saveCameraCalibration({
           cameraId: stats.activeCameraId,
@@ -204,7 +212,7 @@ export function useDartCameraController(): DartCameraController {
         )
       }
     },
-    [stats.activeCameraId, stats.activeCameraName]
+    [orienting20, stats.activeCameraId, stats.activeCameraName]
   )
 
   const saveEvalPhoto = useCallback(
@@ -270,6 +278,72 @@ export function useDartCameraController(): DartCameraController {
     [autoSaveFixes, stats.activeCameraName, stats.resolutionWidth, stats.resolutionHeight]
   )
 
+  const saveDebugPhoto = useCallback(
+    async (kind: 'live' | 'empty'): Promise<boolean> => {
+      const view = cameraRef.current
+      if (!view) return false
+
+      setSavingPhoto(true)
+      try {
+        const calibration = view.getCalibrationPoints()
+        const tag = kind === 'empty' ? 'Empty Ref' : 'Live Frame'
+        const caption = `NitroDarts Debug · ${tag} · ${stats.detectorState} · diff=${Math.round(stats.diffPixels)}px (thr=${diffThreshold})`
+        const metadataJson = JSON.stringify({
+          schema: 'nitro-darts-debug-v1',
+          kind: kind === 'empty' ? 'debug_empty' : 'debug_live',
+          capturedAt: new Date().toISOString(),
+          cameraName: stats.activeCameraName,
+          resolution: {
+            width: Math.round(stats.resolutionWidth),
+            height: Math.round(stats.resolutionHeight),
+          },
+          calibrationAnchors: calibration,
+          detectorState: stats.detectorState,
+          diffPixels: Math.round(stats.diffPixels),
+          diffThreshold,
+          motionScore: Number(stats.motionScore.toFixed(4)),
+          motionThreshold,
+          hasReference: stats.hasReference,
+        })
+        const ok = await view.saveVisitPhoto(caption, metadataJson)
+        if (ok) {
+          setSavedPhotoCount((c) => c + 1)
+          setLastSavedNotice(`${tag} saved to Photos`)
+          setStatusMessage(`${tag} exported to iPad Photos with raw frame + calibration EXIF.`)
+          showToast({
+            title: `${tag} saved`,
+            description: 'Exported untouched raw frame + calibration JSON to Photos.',
+            variant: 'success',
+            durationMs: 2400,
+          })
+          return true
+        }
+        setStatusMessage(
+          kind === 'empty'
+            ? 'No empty reference captured yet (or Photos access denied).'
+            : 'Could not save to Photos — allow Photos access in iPadOS Settings.'
+        )
+        return false
+      } catch (err) {
+        setStatusMessage(`Save debug photo error: ${String(err)}`)
+        return false
+      } finally {
+        setSavingPhoto(false)
+      }
+    },
+    [
+      stats.activeCameraName,
+      stats.resolutionWidth,
+      stats.resolutionHeight,
+      stats.detectorState,
+      stats.diffPixels,
+      stats.motionScore,
+      stats.hasReference,
+      diffThreshold,
+      motionThreshold,
+    ]
+  )
+
   const handleTapPoint = useCallback(
     (normX: number, normY: number) => {
       if (calibrating) {
@@ -308,6 +382,51 @@ export function useDartCameraController(): DartCameraController {
         return
       }
 
+      if (orienting20 && cameraRef.current) {
+        const probe = cameraRef.current.scoreNormalizedPoint(normX, normY)
+        if (probe.rMm <= 16 || probe.rMm > 170) {
+          setStatusMessage('Tap inside the 20 scoring bed (between bull and double wire).')
+          return
+        }
+        // Auto Rings has 10-fold color symmetry (every 36° = 2 sectors).
+        const steps36 = ((Math.round(probe.angleDeg / 36) % 10) + 10) % 10
+        const deltaDeg = steps36 * 36
+        const currentAnchors = cameraRef.current.getCalibrationPoints()
+        let finalAnchors = currentAnchors
+        if (deltaDeg !== 0) {
+          const rotated = rotateCalibrationAnchors(currentAnchors, deltaDeg)
+          if (rotated && cameraRef.current.setCalibrationPoints(rotated)) {
+            const refined = cameraRef.current.getCalibrationPoints()
+            finalAnchors = refined.length === 4 ? refined : rotated
+          }
+        }
+        const verified = cameraRef.current.scoreNormalizedPoint(normX, normY)
+        if (verified.segment !== 20 || finalAnchors.length !== 4) {
+          setStatusMessage('Could not verify sector 20. Tap the middle of the 20 bed again.')
+          return
+        }
+        saveCameraCalibration({
+          cameraId: stats.activeCameraId,
+          cameraName: stats.activeCameraName,
+          points: finalAnchors,
+        })
+        setLastTapTest(verified)
+        setOrienting20(false)
+        setLastRealignNotice(
+          deltaDeg === 0 ? 'Auto-ring oriented (0°)' : `Auto-ring oriented (+${deltaDeg}°)`
+        )
+        setStatusMessage(
+          `Orientation locked (${verified.label})! Now tap Capture Empty Board.`
+        )
+        showToast({
+          title: `20 locked (${verified.label})`,
+          description: 'Now tap Capture Empty Board to arm auto-scoring.',
+          variant: 'success',
+          durationMs: 2400,
+        })
+        return
+      }
+
       if (stats.isCalibrated && cameraRef.current) {
         const probe = cameraRef.current.scoreNormalizedPoint(normX, normY)
         setLastTapTest(probe)
@@ -316,10 +435,18 @@ export function useDartCameraController(): DartCameraController {
         )
       }
     },
-    [calibrating, calibrationDraft, stats.activeCameraId, stats.activeCameraName, stats.isCalibrated]
+    [
+      calibrating,
+      orienting20,
+      calibrationDraft,
+      stats.activeCameraId,
+      stats.activeCameraName,
+      stats.isCalibrated,
+    ]
   )
 
   const startManualCalibration = useCallback(() => {
+    setOrienting20(false)
     setCalibrating(true)
     setCalibrationDraft([])
     setLastTapTest(null)
@@ -331,37 +458,40 @@ export function useDartCameraController(): DartCameraController {
 
   const cancelCalibration = useCallback(() => {
     setCalibrating(false)
+    setOrienting20(false)
     setCalibrationDraft([])
     setStatusMessage('Calibration canceled.')
+  }, [])
+
+  const cancelOrient20 = useCallback(() => {
+    setOrienting20(false)
+    setStatusMessage('Using this orientation for this session only. Verify the grid before capturing.')
   }, [])
 
   const runAutoCalibrate = useCallback(async () => {
     if (!cameraRef.current) return
     setCalibrating(false)
+    setOrienting20(false)
     setCalibrationDraft([])
     setStatusMessage('Scanning red & green scoring rings...')
     try {
       const pts = await cameraRef.current.autoCalibrateBoard()
       if (pts.length === 4) {
-        saveCameraCalibration({
-          cameraId: stats.activeCameraId,
-          cameraName: stats.activeCameraName,
-          points: pts,
-        })
         setLastTapTest(null)
-        setLastRealignNotice('Saved auto-ring calibration')
+        setOrienting20(true)
+        setLastRealignNotice('Rings locked — tap 20 to orient')
         setStatusMessage(
-          'Auto rings locked! Tap single 20 to verify S20, then tap Capture Empty Board.'
+          'Rings locked! Tap anywhere inside the 20 bed to set board orientation.'
         )
       } else {
         setStatusMessage(
-          'Could not auto-detect all rings. Use Calibrate 4 Wires to tap the 4 wire edges.'
+          'Could not auto-detect all rings. Use 4-Wire to tap the 4 wire edges.'
         )
       }
     } catch (err) {
       setStatusMessage(`Auto-calibrate error: ${String(err)}`)
     }
-  }, [stats.activeCameraId, stats.activeCameraName])
+  }, [])
 
   const runCaptureReference = useCallback(async (): Promise<boolean> => {
     if (!cameraRef.current) return false
@@ -392,7 +522,14 @@ export function useDartCameraController(): DartCameraController {
     try {
       const found = await cameraRef.current.detectNow()
       if (!found) {
-        setStatusMessage('No new dart found. Lower Diff Threshold or check empty-board reference.')
+        const msg = 'No new dart found. Try Recapture Empty Board or lower Diff Threshold.'
+        setStatusMessage(msg)
+        showToast({
+          title: 'No dart detected',
+          description: 'Try Recapture Empty Board or lower Diff Threshold.',
+          variant: 'default',
+          durationMs: 2400,
+        })
       }
       return found
     } catch (err) {
@@ -413,7 +550,7 @@ export function useDartCameraController(): DartCameraController {
     setCameraError(msg)
   }, [])
 
-  const isReadyForAutoPlay = permission === 'authorized' && stats.isCalibrated && stats.hasReference
+  const isReadyForAutoPlay = permission === 'authorized' && !orienting20 && !calibrating && stats.isCalibrated && stats.hasReference
 
   return {
     cameraRef,
@@ -433,6 +570,8 @@ export function useDartCameraController(): DartCameraController {
     setAutoRealignEnabled,
     lockControls,
     setLockControls,
+    collectTrainingData,
+    setCollectTrainingData,
     autoSaveFixes,
     setAutoSaveFixes,
     diffThreshold,
@@ -440,9 +579,11 @@ export function useDartCameraController(): DartCameraController {
     motionThreshold,
     setMotionThreshold,
     calibrating,
+    orienting20,
     calibrationDraft,
     startManualCalibration,
     cancelCalibration,
+    cancelOrient20,
     runAutoCalibrate,
     runCaptureReference,
     runDetectNow,
@@ -454,6 +595,7 @@ export function useDartCameraController(): DartCameraController {
     lastTapTest,
     isReadyForAutoPlay,
     saveEvalPhoto,
+    saveDebugPhoto,
     handleTapPoint,
     handleCalibrationUpdated,
     handleDebugStats,

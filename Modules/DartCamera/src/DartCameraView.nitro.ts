@@ -14,6 +14,8 @@ export declare class DartCameraView extends View {
   public constructor()
   deviceId: string
   running: boolean
+  collectTrainingData: boolean
+  recordCorrection(dartId: number, label: string): void
   autoDetectEnabled: boolean
   autoRealignEnabled: boolean
   showOverlay: boolean

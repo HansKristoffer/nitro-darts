@@ -6,4 +6,5 @@ internal struct DartVisionMarker: Sendable {
   let tipNormY: Double
   let tailNormX: Double
   let tailNormY: Double
+  var pose: DartPose? = nil
 }

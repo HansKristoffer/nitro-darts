@@ -49,6 +49,7 @@ internal final class DartBoardOverlayLayer: CALayer {
     previewLayer: AVCaptureVideoPreviewLayer,
     homography: DartHomography?,
     markers: [DartVisionMarker],
+    frameSize: CGSize,
     visible: Bool
   ) {
     CATransaction.begin()
@@ -137,6 +138,13 @@ internal final class DartBoardOverlayLayer: CALayer {
       let tailPt = previewLayer.layerPointConverted(
         fromCaptureDevicePoint: CGPoint(x: m.tailNormX, y: m.tailNormY)
       )
+      if let pose = m.pose, frameSize.width > 0, frameSize.height > 0 {
+        for p in [pose.barrel, pose.shaft, pose.flight] {
+          let point = previewLayer.layerPointConverted(fromCaptureDevicePoint:
+            CGPoint(x: p.x / frameSize.width, y: p.y / frameSize.height))
+          shaftsPath.append(UIBezierPath(ovalIn: CGRect(x: point.x - 2, y: point.y - 2, width: 4, height: 4)))
+        }
+      }
       shaftsPath.move(to: tailPt)
       shaftsPath.addLine(to: tipPt)
       tipsPath.append(

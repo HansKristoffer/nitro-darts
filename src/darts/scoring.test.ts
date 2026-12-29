@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   applyHomography,
   CALIBRATION_WIRE_STEPS,
+  rotateCalibrationAnchors,
   scoreBoardPointMm,
   solveHomography,
 } from './scoring'
@@ -69,5 +70,56 @@ describe('solveHomography', () => {
     const center = applyHomography(h, { x: 0.5, y: 0.53 })
     expect(center).not.toBeNull()
     expect(Math.hypot(center!.x, center!.y)).toBeLessThan(30)
+  })
+
+  test('rotates calibration anchors by 180° and 36° under perspective', () => {
+    const anchors = [
+      { normX: 0.365, normY: 0.256 },
+      { normX: 0.791, normY: 0.33 },
+      { normX: 0.777, normY: 0.844 },
+      { normX: 0.093, normY: 0.635 },
+    ]
+    const dst = [
+      { x: CALIBRATION_WIRE_STEPS[0]!.xMm, y: CALIBRATION_WIRE_STEPS[0]!.yMm },
+      { x: CALIBRATION_WIRE_STEPS[1]!.xMm, y: CALIBRATION_WIRE_STEPS[1]!.yMm },
+      { x: CALIBRATION_WIRE_STEPS[2]!.xMm, y: CALIBRATION_WIRE_STEPS[2]!.yMm },
+      { x: CALIBRATION_WIRE_STEPS[3]!.xMm, y: CALIBRATION_WIRE_STEPS[3]!.yMm },
+    ] as const
+
+    // 180° rotation should swap opposite anchors (0<->2, 1<->3)
+    const rot180 = rotateCalibrationAnchors(anchors, 180)
+    expect(rot180).not.toBeNull()
+    expect(rot180![0]!.normX).toBeCloseTo(anchors[2]!.normX, 4)
+    expect(rot180![0]!.normY).toBeCloseTo(anchors[2]!.normY, 4)
+    expect(rot180![1]!.normX).toBeCloseTo(anchors[3]!.normX, 4)
+    expect(rot180![1]!.normY).toBeCloseTo(anchors[3]!.normY, 4)
+
+    // 36° rotation should move old S18 (+36° clockwise from 20) to S20 (0°)
+    const rot36 = rotateCalibrationAnchors(anchors, 36)!
+    const oldBoardToNorm = solveHomography(
+      dst,
+      anchors.map((p) => ({ x: p.normX, y: p.normY })) as [
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+      ]
+    )!
+    const newNormToBoard = solveHomography(
+      rot36.map((p) => ({ x: p.normX, y: p.normY })) as [
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+        { x: number; y: number },
+      ],
+      dst
+    )!
+    // Point at center of S18 (r=130, angle=-54° in math coords = +36° clockwise from 20)
+    const s18Norm = applyHomography(oldBoardToNorm, {
+      x: 130 * Math.cos((-54 * Math.PI) / 180),
+      y: 130 * Math.sin((-54 * Math.PI) / 180),
+    })!
+    const mapped = applyHomography(newNormToBoard, s18Norm)!
+    expect(scoreBoardPointMm(mapped.x, mapped.y).label).toBe('S20')
   })
 })

@@ -4,6 +4,7 @@ import {
   addCameraDartToSession,
   addManualDartToSession,
   adjustDartInSession,
+  advanceOnBoardClear,
   advanceTurnInSession,
   buildCompletedMatchRecord,
   createMatchSession,
@@ -308,5 +309,33 @@ describe('game engine: Around the Clock, Shanghai, Killer & Count Up', () => {
     expect(snap.matchWinnerId).toBe('p1')
     expect(snap.countUp['p1']?.points).toBe(300)
     expect(snap.countUp['p2']?.points).toBe(150)
+  })
+})
+
+describe('camera board clear', () => {
+  test('keeps an incomplete visit and consumes a completed visit only once', () => {
+    let session = createMatchSession(makeConfig({ mode: 'x01' }))
+    for (const id of [1, 2]) {
+      session = addCameraDartToSession(session, makeCameraHit(id, 'BULL', 25, 1, 25))
+      expect(advanceOnBoardClear(session)).toBe(session)
+    }
+    session = addCameraDartToSession(session, makeCameraHit(3, 'DBULL', 25, 2, 50))
+    const next = advanceOnBoardClear(session)
+    expect(next.turns[0]?.darts).toHaveLength(3)
+    expect(evaluateMatch(next).currentPlayerId).toBe('p2')
+    expect(advanceOnBoardClear(next)).toBe(next)
+  })
+
+  test('advances after a first-dart bust', () => {
+    const config = makeConfig({ mode: 'x01' })
+    const session = createMatchSession({
+      ...config,
+      x01: { ...config.x01, startScore: 170, inRule: 'straight' },
+    })
+    const twoTrebles = addManualDartToSession(addManualDartToSession(session, 20, 3), 20, 3)
+    const onFifty = advanceTurnInSession(advanceTurnInSession(twoTrebles), true)
+    const bust = addCameraDartToSession(onFifty, makeCameraHit(1, 'T20', 20, 3, 60))
+    expect(evaluateMatch(bust).currentVisitBust).toBe(true)
+    expect(evaluateMatch(advanceOnBoardClear(bust)).currentPlayerId).toBe('p2')
   })
 })

@@ -15,6 +15,8 @@ class HybridDartCameraView private constructor(
 ) : HybridDartCameraViewSpec(), NativeView, ViewOperations by nativeState {
   override var deviceId: String = ""
   override var running: Boolean = true
+  override var collectTrainingData: Boolean = false
+  override fun recordCorrection(dartId: Double, label: String) {}
   override var autoDetectEnabled: Boolean = true
   override var autoRealignEnabled: Boolean = true
   override var showOverlay: Boolean = true

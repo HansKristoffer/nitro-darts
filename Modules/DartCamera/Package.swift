@@ -67,8 +67,12 @@ let package = Package(
       name: name,
       dependencies: [.target(name: "\(name)AppleCxx")] + nitroDependencies,
       path: ".",
-      exclude: excludes(in: ".", keeping: swiftSources),
+      exclude: excludes(in: ".", keeping: swiftSources + ["Resources"]),
       sources: swiftSources,
+      resources: [
+        .copy("Resources/DartTipDetector.mlmodelc"),
+        .copy("Resources/BrioPose.json")
+      ],
       cxxSettings: cxxSettings,
       swiftSettings: [
         // UIKit implementations run synchronously on the host's main thread.

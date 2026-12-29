@@ -985,6 +985,11 @@ export function addManualDartToSession(
   }
 }
 
+/** A clear can also be a fallen dart. Only finish a visit already closed by the rules. */
+export function advanceOnBoardClear(session: MatchSession): MatchSession {
+  return evaluateMatch(session).awaitingTurnAdvance ? advanceTurnInSession(session) : session
+}
+
 /**
  * Commits the current visit and moves to the next player (or next leg).
  * Safe to call when `currentVisitDarts` is empty (commits a 0-dart / skipped turn only if `allowEmpty` is true).

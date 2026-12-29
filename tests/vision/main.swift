@@ -53,7 +53,8 @@ func frame(_ rgb: [UInt8], width w: Int = width, height h: Int = height) -> Dart
   #endif
   let luma = (0..<(w * h)).map { i -> UInt8 in
     let p = i * 3
-    return UInt8((Int(rgb[p]) * 77 + Int(rgb[p + 1]) * 150 + Int(rgb[p + 2]) * 29) >> 8)
+    let weighted: Int = Int(rgb[p]) * 77 + Int(rgb[p + 1]) * 150 + Int(rgb[p + 2]) * 29
+    return UInt8(weighted >> 8)
   }
   return DartFrameBuffer(width: w, height: h, rgb: rgb, luma: luma)
 }
@@ -90,7 +91,11 @@ let automatic = CommandLine.arguments.contains("--automatic")
 func replay(_ engine: DartVisionEngine, reference: DartFrameBuffer, current: DartFrameBuffer) -> DartHitEvent?
 {
   engine.autoDetectEnabled = false
-  engine.resetVisit()
+  #if LEGACY
+    engine.resetVisit()
+  #else
+    engine.resetOnEmptyBoard()
+  #endif
   _ = engine.processFrame(reference, timestamp: 0)
   engine.autoDetectEnabled = automatic
   _ = engine.processFrame(current, timestamp: 1)
@@ -367,4 +372,455 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
   let hitAfterBump = bumpEngine.processFrame(bumpedDartFrame, timestamp: 5.6).detected?.hit
   precondition(hitAfterBump?.label == "T20", "Expected T20 after camera-bump realign, got \(String(describing: hitAfterBump?.label))")
   print("Camera-bump auto-realign and post-bump T20 scoring passed (drift=\(String(format: "%.2f", realign!.driftPx)) px)")
+
+  // Pull-to-reveal: Dart 1 is scored at T20, then player pulls Dart 1 leaving an occluded
+  // Dart 2 at T1 still in the board -> engine scores T1 instead of clearing the turn,
+  // and pulling Dart 2 afterwards clears the board.
+  let revealEngine = DartVisionEngine()
+  arm(revealEngine, ref, anchors)
+  var d1Img = empty
+  drawDart(&d1Img, tip: project(0, -103), slope: 0.02, length: 170)
+  let d1Frame = frame(d1Img)
+  _ = revealEngine.processFrame(d1Frame, timestamp: 2.0)
+  _ = revealEngine.processFrame(d1Frame, timestamp: 2.1)
+  let r1 = revealEngine.processFrame(d1Frame, timestamp: 2.6)
+  precondition(r1.detected?.hit.label == "T20")
+  // Now Dart 1 is pulled, revealing Dart 2 at T1 (angle = +18 deg from top = -72 deg math)
+  var d2Img = empty
+  let t1Rad = -72.0 * Double.pi / 180.0
+  drawDart(&d2Img, tip: project(103 * cos(t1Rad), 103 * sin(t1Rad)), slope: -0.02, length: 170)
+  let d2Frame = frame(d2Img)
+  _ = revealEngine.processFrame(d2Frame, timestamp: 4.0)
+  _ = revealEngine.processFrame(d2Frame, timestamp: 4.1)
+  let r2 = revealEngine.processFrame(d2Frame, timestamp: 4.6)
+  precondition(r2.detected?.hit.label == "T1" && !r2.boardCleared, "Expected pull-to-reveal T1, got \(String(describing: r2))")
+  // Now pull Dart 2 -> board clears!
+  _ = revealEngine.processFrame(ref, timestamp: 6.0)
+  _ = revealEngine.processFrame(ref, timestamp: 6.1)
+  let r3 = revealEngine.processFrame(ref, timestamp: 6.6)
+  precondition(r3.boardCleared, "Expected board clear after pulling final dart")
+  print("Pull-to-reveal occluded dart and final board clear passed")
+
+  // Surround MISS: a dart landing outside the outer double ring on the black surround (r = 225 mm)
+  // should register as MISS (0 pts) rather than being silently ignored.
+  let missEngine = DartVisionEngine()
+  arm(missEngine, ref, anchors)
+  var missImg = empty
+  drawDart(&missImg, tip: project(225, 0), slope: 0.0, length: 170)
+  let missFrame = frame(missImg)
+  _ = missEngine.processFrame(missFrame, timestamp: 2.0)
+  _ = missEngine.processFrame(missFrame, timestamp: 2.1)
+  let missHit = missEngine.processFrame(missFrame, timestamp: 2.6).detected?.hit
+  precondition(missHit?.label == "MISS" && missHit?.score == 0, "Expected MISS on surround hit, got \(String(describing: missHit?.label))")
+  print("Surround MISS detection passed (r=\(String(format: "%.1f", missHit!.rMm)) mm)")
+
+  // Direct-BGRA fixture exercising the live camera zero-copy BGRA path.
+  final class DirectBGRAFixture: DartFrameSource {
+    let width: Int
+    let height: Int
+    let stride: Int
+    let bytes: [UInt8]
+    init(_ frame: DartFrameBuffer) {
+      width = frame.width
+      height = frame.height
+      stride = width * 4 + 16
+      var packed = [UInt8](repeating: 255, count: stride * height)
+      for y in 0..<height {
+        for x in 0..<width {
+          let i = (y * width + x) * 3
+          let p = y * stride + x * 4
+          packed[p] = frame.rgb[i + 2]
+          packed[p + 1] = frame.rgb[i + 1]
+          packed[p + 2] = frame.rgb[i]
+        }
+      }
+      bytes = packed
+    }
+    func motionLuma(_ grid: DartMotionGrid) -> [UInt8]? {
+      withBGRA { grid.sampleBGRA($0, bytesPerRow: $1) }
+    }
+    func withBGRA<T>(_ read: (UnsafePointer<UInt8>, Int) -> T) -> T? {
+      bytes.withUnsafeBufferPointer { read($0.baseAddress!, stride) }
+    }
+    func fullResolution() -> DartFrameBuffer? {
+      withBGRA { DartFrameBuffer(width: width, height: height, bgra: $0, bytesPerRow: $1) }
+    }
+  }
+
+  func armBGRA(_ eng: DartVisionEngine, _ base: DirectBGRAFixture) {
+    _ = eng.processFrame(base, timestamp: 0)
+    precondition(eng.setCalibrationPoints(anchors))
+    var armed = false
+    eng.beginReferenceCapture { armed = $0 }
+    for i in 1...8 { _ = eng.processFrame(base, timestamp: Double(i) / 30) }
+    precondition(armed)
+  }
+
+  let bgraEmpty = DirectBGRAFixture(ref)
+
+  // Sequence audit. Keep observing after each settle to catch delayed
+  // duplicates, premature clears, and scores carried across player changes.
+  do {
+    func observe(_ engine: DartVisionEngine, _ image: DirectBGRAFixture, at start: Double, frames: Int = 35) -> [String] {
+      var events: [String] = []
+      for i in 0..<frames {
+        let result = engine.processFrame(image, timestamp: start + Double(i) / 30)
+        if let dart = result.detected { events.append(dart.hit.label) }
+        if result.boardCleared { events.append("clear") }
+      }
+      return events
+    }
+
+    var failures = 0
+    func check(_ name: String, _ actual: [String], _ expected: [String]) {
+      if actual != expected {
+        print("FAIL", name, "expected", expected, "observed", actual)
+        failures += 1
+      }
+    }
+
+    var first = empty
+    drawDart(&first, tip: project(0, 0), slope: -0.02, length: 170)
+    var pair = first
+    drawDart(&pair, tip: project(11, 0), slope: 0.04, length: 170)
+    let one = DirectBGRAFixture(frame(first))
+    let two = DirectBGRAFixture(frame(pair))
+    // An early, smaller far-edge dart should be scored first even though
+    // the larger near-edge dart wins a single-frame scan.
+    let rapid = DartVisionEngine()
+    armBGRA(rapid, bgraEmpty)
+    var far = empty
+    drawDart(&far, tip: project(0, 166), slope: -0.02, length: 140)
+    let early = DirectBGRAFixture(frame(far))
+    var both = far
+    drawDart(&both, tip: project(0, -166), slope: 0.02, length: 190)
+    check("first plateau", observe(rapid, early, at: 2, frames: 6), [])
+    check("rapid arrival order", observe(rapid, DirectBGRAFixture(frame(both)), at: 2.2), ["D3", "D20"])
+    check("rapid clear", observe(rapid, bgraEmpty, at: 4), ["clear"])
+    check("bounce transient", observe(rapid, early, at: 6, frames: 6), [])
+    check("bounce replaced by DBULL", observe(rapid, one, at: 6.2), ["DBULL"])
+    check("idle", observe(rapid, one, at: 8, frames: 120), [])
+    precondition((59...61).contains(rapid.history.samples.count))
+    rapid.resetCamera()
+    precondition(rapid.history.samples.isEmpty)
+
+    let threeRapid = DartVisionEngine()
+    armBGRA(threeRapid, bgraEmpty)
+    var twoRapid = far
+    drawDart(&twoRapid, tip: project(-103, 0), slope: -0.22, length: 170)
+    var finalRapid = twoRapid
+    drawDart(&finalRapid, tip: project(0, -166), slope: 0.02, length: 190)
+    check("first of three", observe(threeRapid, early, at: 2, frames: 6), [])
+    check("second of three", observe(threeRapid, DirectBGRAFixture(frame(twoRapid)), at: 2.2, frames: 6), [])
+    check("three rapid impacts", observe(threeRapid, DirectBGRAFixture(frame(finalRapid)), at: 2.4),
+      ["D3", "T11", "D20"])
+
+    let modeled = DartVisionEngine()
+    let url = URL(fileURLWithPath: "Modules/DartCamera/Resources/BrioPose.json")
+    guard let model = DartPoseModel.load(url) else { fatalError("Missing or invalid Brio model") }
+    modeled.poseModel = model
+    armBGRA(modeled, bgraEmpty)
+    var captures: [DartTrainingExample] = []
+    modeled.onTrainingExample = { captures.append($0) }
+    check("pose score", observe(modeled, one, at: 2), ["DBULL"])
+    guard let capture = captures.first, let pose = capture.marker.pose else {
+      fatalError("Expected an ordered four-point pose")
+    }
+    precondition(captures.count == 1 && capture.before.rgb == empty && capture.after.rgb == first)
+    precondition(pose.tip.y < pose.barrel.y && pose.barrel.y < pose.shaft.y && pose.shaft.y < pose.flight.y)
+    precondition(abs(pose.tip.y - project(0, 0).normY * Double(height)) < 12)
+    let files = try! capture.files(session: "test", camera: "Brio 500") { Data($0.rgb.prefix(12)) }
+    let metadata = try! JSONSerialization.jsonObject(with: files["throw.labels.json"]!) as! [String: Any]
+    precondition(metadata["reviewed"] as? Bool == false && metadata["prediction"] as? String == "DBULL")
+    precondition(files["motion-0.pgm"] != nil && files["before.png"] != nil && files["after.png"] != nil)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = DartTrainingStore(root: folder) { fatalError($0) }
+    store.capture(capture, camera: "Brio 500") { Data($0.rgb.prefix(12)) }
+    let written = DispatchSemaphore(value: 0)
+    store.correct(id: capture.marker.hit.id, label: "BULL") { written.signal() }
+    precondition(written.wait(timeout: .now() + 5) == .success)
+    let session = try! FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)[0]
+    let saved = session.appendingPathComponent("dart-1/throw.labels.json")
+    let edited = try! JSONSerialization.jsonObject(with: Data(contentsOf: saved)) as! [String: Any]
+    precondition(edited["correctedScore"] as? String == "BULL" && edited["reviewed"] as? Bool == false)
+    modeled.onTrainingExample = nil
+    check("pose clear", observe(modeled, bgraEmpty, at: 4), ["clear"])
+    check("collection off", observe(modeled, one, at: 6), ["DBULL"])
+    precondition(captures.count == 1)
+
+    let reset = DartVisionEngine()
+    armBGRA(reset, bgraEmpty)
+    check("before manual advance", observe(reset, one, at: 2), ["DBULL"])
+    reset.resetVisit()
+    check("unchanged board after manual advance", observe(reset, one, at: 4), [])
+
+    precondition(reset.detectNow() == nil)
+    check("old board clears silently", observe(reset, bgraEmpty, at: 6), [])
+    check("new player at same spot", observe(reset, one, at: 8), ["DBULL"])
+    check("clear once", observe(reset, bgraEmpty, at: 10, frames: 80), ["clear"])
+
+    // Removal controls. Pull either dart with no third one behind it.
+    var second = empty
+    drawDart(&second, tip: project(11, 0), slope: 0.04, length: 170)
+    for (dx, dy) in [(0, 0), (-2, 1), (0, 2), (4, 0)] {
+      let shifted = DartVisionEngine()
+      armBGRA(shifted, bgraEmpty)
+      var inner = empty
+      drawDart(&inner, tip: project(0, 5), slope: 0.06, length: 170)
+      let shiftedDart = DirectBGRAFixture(frame(shiftImage(inner, dx: dx, dy: dy)))
+      check("shifted DBULL (\(dx), \(dy))", observe(shifted, shiftedDart, at: 2), ["DBULL"])
+      check("shifted DBULL clear", observe(shifted, bgraEmpty, at: 4), ["clear"])
+      for survivor in [first, second] {
+        let control = DartVisionEngine()
+        armBGRA(control, bgraEmpty)
+        check("control first", observe(control, one, at: 2), ["DBULL"])
+        check("control second", observe(control, two, at: 4), ["BULL"])
+        let remaining = DirectBGRAFixture(frame(shiftImage(survivor, dx: dx, dy: dy)))
+        check("survivor at (\(dx), \(dy))", observe(control, remaining, at: 6, frames: 90), [])
+        let cleared = DirectBGRAFixture(frame(shiftImage(empty, dx: dx, dy: dy)))
+        check("clear at (\(dx), \(dy))", observe(control, cleared, at: 10), ["clear"])
+      }
+    }
+
+    var simultaneous = empty
+    drawDart(&simultaneous, tip: project(0, -166), slope: 0.02, length: 190)
+    drawDart(&simultaneous, tip: project(0, 166), slope: -0.02, length: 140)
+    let multi = DartVisionEngine()
+    armBGRA(multi, bgraEmpty)
+    let landedTogether = DirectBGRAFixture(frame(simultaneous))
+    check("hands-off recovery", observe(multi, landedTogether, at: 2, frames: 90).sorted(), ["D20", "D3"])
+    check("multi clear", observe(multi, bgraEmpty, at: 6), ["clear"])
+
+    drawDart(&simultaneous, tip: project(-103, 0), slope: -0.22, length: 170)
+    let triple = DartVisionEngine()
+    armBGRA(triple, bgraEmpty)
+    let three = DirectBGRAFixture(frame(simultaneous))
+    check("three together", observe(triple, three, at: 2, frames: 90).sorted(), ["D20", "D3", "T11"])
+    triple.resetVisit()
+    check("manual advance with three", observe(triple, three, at: 6), [])
+    check("clear after manual advance with three", observe(triple, bgraEmpty, at: 8), [])
+    check("first dart after three", observe(triple, one, at: 10), ["DBULL"])
+
+    let startup = DartVisionEngine()
+    precondition(startup.setCalibrationPoints(anchors))
+    _ = observe(startup, one, at: 1, frames: 100)
+    if startup.emptyReference?.rgb == first {
+      print("FAIL startup accepted an occupied board without a model")
+      failures += 1
+    }
+
+    for partial in [false, true] {
+      for slope in [-0.12, -0.04, 0.0, 0.04, 0.08, 0.12, 0.16, 0.20] {
+        let engine = DartVisionEngine()
+        armBGRA(engine, bgraEmpty)
+        let name = "partial=\(partial) slope=\(slope)"
+        check(name + " first", observe(engine, one, at: 2), ["DBULL"])
+        check(name + " second", observe(engine, two, at: 4), ["BULL"])
+        var after = partial ? first : empty
+        drawDart(&after, tip: project(11, -3), slope: slope, length: 155)
+        let revealed = DirectBGRAFixture(frame(after))
+        check(name + " reveal", observe(engine, revealed, at: 6, frames: 90), ["BULL"])
+        check(name + " overlay", engine.visibleMarkers.map { $0.hit.label },
+          partial ? ["DBULL", "BULL"] : ["BULL"])
+        check(name + " score history", engine.markers.map { $0.hit.label }, ["DBULL", "BULL", "BULL"])
+        check(name + " final removal", observe(engine, bgraEmpty, at: 10), ["clear"])
+      }
+    }
+
+    final class OffsetTip: DartMLTipDetecting {
+      let isReady = true
+      func detectTips(from source: any DartFrameSource) -> [DartMLTipCandidate]? {
+        let tip = project(7.5, 0)
+        return [DartMLTipCandidate(normX: tip.normX, normY: tip.normY, confidence: 0.49)]
+      }
+    }
+    let hybrid = DartVisionEngine()
+    armBGRA(hybrid, bgraEmpty)
+    hybrid.mlTipDetector = OffsetTip()
+    check("lateral ML offset", observe(hybrid, one, at: 2), ["DBULL"])
+    print("Visit audit failures:", failures)
+    if failures > 0 { exit(1) }
+    if CommandLine.arguments.contains("--audit-visits") { exit(0) }
+  }
+
+  // Regression 1 (P0): Near D20 + far D3, remove only D20 -> must NOT double-score D3 or clear board.
+  let dupEng = DartVisionEngine()
+  armBGRA(dupEng, bgraEmpty)
+  var nearImg = empty
+  drawDart(&nearImg, tip: project(0, -166), slope: 0.02, length: 190)
+  var bothNearFar = nearImg
+  drawDart(&bothNearFar, tip: project(0, 166), slope: -0.02, length: 140)
+  var onlyFar = empty
+  drawDart(&onlyFar, tip: project(0, 166), slope: -0.02, length: 140)
+  let nearF = DirectBGRAFixture(frame(nearImg))
+  let bothF = DirectBGRAFixture(frame(bothNearFar))
+  let farF = DirectBGRAFixture(frame(onlyFar))
+  _ = dupEng.processFrame(nearF, timestamp: 2.0)
+  _ = dupEng.processFrame(nearF, timestamp: 2.1)
+  precondition(dupEng.processFrame(nearF, timestamp: 2.6).detected?.hit.label == "D20")
+  _ = dupEng.processFrame(bothF, timestamp: 4.0)
+  _ = dupEng.processFrame(bothF, timestamp: 4.1)
+  precondition(dupEng.processFrame(bothF, timestamp: 4.6).detected?.hit.label == "D3")
+  _ = dupEng.processFrame(farF, timestamp: 6.0)
+  _ = dupEng.processFrame(farF, timestamp: 6.1)
+  let afterPartialPull = dupEng.processFrame(farF, timestamp: 6.6)
+  precondition(afterPartialPull.detected == nil && !afterPartialPull.boardCleared && dupEng.markers.count == 2,
+    "Partial pull double-scored or cleared prematurely: \(String(describing: afterPartialPull))")
+
+  // Regression 2 (P0): Persistent +46 red-channel WB shift -> dart scores AND board clears on pull.
+  func shiftRed(_ src: [UInt8], dr: Int) -> [UInt8] {
+    var out = src
+    for i in stride(from: 0, to: out.count, by: 3) {
+      out[i] = UInt8(max(0, min(255, Int(out[i]) + dr)))
+    }
+    return out
+  }
+  let wbEng = DartVisionEngine()
+  armBGRA(wbEng, bgraEmpty)
+  let wbDartF = DirectBGRAFixture(frame(shiftRed(onlyFar, dr: 46)))
+  let wbEmptyF = DirectBGRAFixture(frame(shiftRed(empty, dr: 46)))
+  _ = wbEng.processFrame(wbDartF, timestamp: 2.0)
+  _ = wbEng.processFrame(wbDartF, timestamp: 2.1)
+  precondition(wbEng.processFrame(wbDartF, timestamp: 2.6).detected?.hit.label == "D3", "WB-shifted D3 failed")
+  _ = wbEng.processFrame(wbEmptyF, timestamp: 4.0)
+  _ = wbEng.processFrame(wbEmptyF, timestamp: 4.1)
+  precondition(wbEng.processFrame(wbEmptyF, timestamp: 4.6).boardCleared, "WB-shifted board clear failed")
+
+  // Regression 3 (P0): Camera bump with embedded dart must NOT overwrite emptyReference.
+  let bumpDartEng = DartVisionEngine()
+  armBGRA(bumpDartEng, bgraEmpty)
+  let savedEmptyRgb = bumpDartEng.emptyReference!.rgb
+  let bumpedWithDartF = DirectBGRAFixture(frame(shiftImage(onlyFar, dx: 6, dy: 5)))
+  _ = bumpDartEng.processFrame(bumpedWithDartF, timestamp: 2.0)
+  _ = bumpDartEng.processFrame(bumpedWithDartF, timestamp: 2.1)
+  _ = bumpDartEng.processFrame(bumpedWithDartF, timestamp: 2.6)
+  precondition(bumpDartEng.emptyReference!.rgb == savedEmptyRgb, "Camera bump with embedded dart contaminated emptyReference!")
+
+  // Regression 4 (P1): Two darts arriving before one settle -> detectNow() reconciles the 2nd dart.
+  let twoEng = DartVisionEngine()
+  armBGRA(twoEng, bgraEmpty)
+  _ = twoEng.processFrame(bothF, timestamp: 2.0)
+  _ = twoEng.processFrame(bothF, timestamp: 2.1)
+  let firstOfTwo = twoEng.processFrame(bothF, timestamp: 2.6).detected?.hit.label
+  let secondOfTwo = twoEng.detectNow()?.hit.label
+  precondition(Set([firstOfTwo, secondOfTwo]) == Set(["D20", "D3"]),
+    "Expected D20 and D3 via detectNow reconciliation, got \(String(describing: firstOfTwo)) and \(String(describing: secondOfTwo))")
+
+  // Regression 5 (P0): Shifted/glinted diagonal radial spider wire (e.g. 27 deg wire spanning
+  // bullseye to surround) must NEVER register as a phantom MISS dart, even with a ring widening.
+  var wireImg = empty
+  let wireRad = 27.0 * Double.pi / 180.0
+  for step in 0...320 {
+    let r = 35.0 + Double(step) * 0.52
+    let p = project(r * cos(wireRad), r * sin(wireRad))
+    let cx = Int(round(p.normX * Double(width)))
+    let cy = Int(round(p.normY * Double(height)))
+    let halfW = (abs(r - 103.0) < 6.0 || abs(r - 166.0) < 6.0) ? 3 : 1
+    for dx in -halfW...halfW {
+      for dy in -1...1 {
+        let x = cx + dx
+        let y = cy + dy
+        guard x >= 0 && x < width && y >= 0 && y < height else { continue }
+        let i = (y * width + x) * 3
+        wireImg[i] = 240
+        wireImg[i + 1] = 240
+        wireImg[i + 2] = 235
+      }
+    }
+  }
+  let wireEng = DartVisionEngine()
+  armBGRA(wireEng, bgraEmpty)
+  let wireF = DirectBGRAFixture(frame(wireImg))
+  _ = wireEng.processFrame(wireF, timestamp: 2.0)
+  _ = wireEng.processFrame(wireF, timestamp: 2.1)
+  let wireRes = wireEng.processFrame(wireF, timestamp: 2.6)
+  precondition(wireRes.detected == nil && wireEng.detectNow() == nil,
+    "Diagonal radial spider wire falsely scored as dart: \(String(describing: wireRes.detected?.hit.label))")
+
+  // Regression 6 (P0): DBULL throw with a forward-biased CoreML candidate (+8 mm ahead on
+  // unchanged empty green outer BULL) must NOT push DBULL into BULL.
+  final class StubMLDetector: DartMLTipDetecting {
+    var isReady: Bool { true }
+    let tips: [DartMLTipCandidate]
+    init(_ tips: [DartMLTipCandidate]) { self.tips = tips }
+    func detectTips(from source: any DartFrameSource) -> [DartMLTipCandidate]? { tips }
+  }
+  let dbullEng = DartVisionEngine()
+  armBGRA(dbullEng, bgraEmpty)
+  var dbullImg = empty
+  drawDart(&dbullImg, tip: project(0, 0), slope: 0.02, length: 170)
+  // Overshot CoreML tip 8.5 mm forward (toward camera-near top/20 in synthetic board) on empty green outer bull
+  let fakeOvershot = project(0, -8.5)
+  dbullEng.mlTipDetector = StubMLDetector([
+    DartMLTipCandidate(normX: fakeOvershot.normX, normY: fakeOvershot.normY, confidence: 0.88)
+  ])
+  let dbullF = DirectBGRAFixture(frame(dbullImg))
+  _ = dbullEng.processFrame(dbullF, timestamp: 2.0)
+  _ = dbullEng.processFrame(dbullF, timestamp: 2.1)
+  let dbullHit = dbullEng.processFrame(dbullF, timestamp: 2.6).detected?.hit
+  precondition(dbullHit?.label == "DBULL",
+    "Forward CoreML overshoot on empty green outer BULL degraded DBULL to \(String(describing: dbullHit?.label))")
+
+  // Regression 7 (P0): Pull-around-occluded-dart (full surround pull):
+  // Dart 1 (DBULL) and Dart 2 (BULL) are scored, while Dart 3 (BULL) is hidden directly behind Dart 2.
+  // Pulling Dart 1 + Dart 2 out around Dart 3 must register Dart 3 instead of clearing the board,
+  // and pulling Dart 3 afterwards must emit boardCleared.
+  let pullAroundEng = DartVisionEngine()
+  armBGRA(pullAroundEng, bgraEmpty)
+  var p1Img = empty
+  drawDart(&p1Img, tip: project(0, 0), slope: -0.02, length: 170)
+  var p12Img = p1Img
+  drawDart(&p12Img, tip: project(11, 0), slope: 0.04, length: 170)
+  // Dart 3 sits directly behind where Dart 2 was (within 3 mm of Dart 2's tip, slightly different angle)
+  var p3OnlyImg = empty
+  drawDart(&p3OnlyImg, tip: project(10, -2), slope: 0.14, length: 155)
+  let p1F = DirectBGRAFixture(frame(p1Img))
+  let p12F = DirectBGRAFixture(frame(p12Img))
+  let p3OnlyF = DirectBGRAFixture(frame(p3OnlyImg))
+  _ = pullAroundEng.processFrame(p1F, timestamp: 2.0)
+  _ = pullAroundEng.processFrame(p1F, timestamp: 2.1)
+  precondition(pullAroundEng.processFrame(p1F, timestamp: 2.6).detected?.hit.label == "DBULL")
+  _ = pullAroundEng.processFrame(p12F, timestamp: 4.0)
+  _ = pullAroundEng.processFrame(p12F, timestamp: 4.1)
+  precondition(pullAroundEng.processFrame(p12F, timestamp: 4.6).detected?.hit.label == "BULL")
+  // Now pull both Dart 1 and Dart 2, leaving hidden Dart 3 uncovered right behind Dart 2's old spot!
+  _ = pullAroundEng.processFrame(p3OnlyF, timestamp: 6.0)
+  _ = pullAroundEng.processFrame(p3OnlyF, timestamp: 6.1)
+  let revealedFull = pullAroundEng.processFrame(p3OnlyF, timestamp: 6.6)
+  precondition(revealedFull.detected?.hit.label == "BULL" && !revealedFull.boardCleared && pullAroundEng.markers.count == 3,
+    "Expected pull-around-occluded Dart 3 to score BULL, got \(String(describing: revealedFull))")
+  // Now pull final Dart 3 -> board clears!
+  _ = pullAroundEng.processFrame(bgraEmpty, timestamp: 8.0)
+  _ = pullAroundEng.processFrame(bgraEmpty, timestamp: 8.1)
+  precondition(pullAroundEng.processFrame(bgraEmpty, timestamp: 8.6).boardCleared,
+    "Expected boardCleared after pulling final revealed Dart 3")
+
+  // Regression 8 (P0): Pull-around-occluded-dart (partial pull):
+  // Dart 1 (DBULL) stays in the board while Dart 2 (BULL) is pulled out, uncovering Dart 3
+  // directly behind Dart 2 (~10 mm from Dart 1). Must score Dart 3 without double-scoring Dart 1.
+  let partialRevealEng = DartVisionEngine()
+  armBGRA(partialRevealEng, bgraEmpty)
+  var p1And3Img = p1Img
+  drawDart(&p1And3Img, tip: project(11, -3), slope: 0.16, length: 155)
+  let p1And3F = DirectBGRAFixture(frame(p1And3Img))
+  _ = partialRevealEng.processFrame(p1F, timestamp: 2.0)
+  _ = partialRevealEng.processFrame(p1F, timestamp: 2.1)
+  precondition(partialRevealEng.processFrame(p1F, timestamp: 2.6).detected?.hit.label == "DBULL")
+  _ = partialRevealEng.processFrame(p12F, timestamp: 4.0)
+  _ = partialRevealEng.processFrame(p12F, timestamp: 4.1)
+  precondition(partialRevealEng.processFrame(p12F, timestamp: 4.6).detected?.hit.label == "BULL")
+  // Pull ONLY Dart 2, leaving Dart 1 (DBULL) + newly uncovered Dart 3 (BULL)
+  _ = partialRevealEng.processFrame(p1And3F, timestamp: 6.0)
+  _ = partialRevealEng.processFrame(p1And3F, timestamp: 6.1)
+  let revealedPartial = partialRevealEng.processFrame(p1And3F, timestamp: 6.6)
+  precondition(revealedPartial.detected?.hit.label == "BULL" && !revealedPartial.boardCleared && partialRevealEng.markers.count == 3,
+    "Expected partial pull-around-occluded Dart 3 to score BULL, got \(String(describing: revealedPartial))")
+  // Now pull Dart 1 + Dart 3 -> board clears!
+  _ = partialRevealEng.processFrame(bgraEmpty, timestamp: 8.0)
+  _ = partialRevealEng.processFrame(bgraEmpty, timestamp: 8.1)
+  precondition(partialRevealEng.processFrame(bgraEmpty, timestamp: 8.6).boardCleared,
+    "Expected boardCleared after pulling Dart 1 and revealed Dart 3")
+
+  print("Direct-BGRA P0/P1 regressions (no duplicate pull, WB clear, bump-with-dart protection, 2-dart reconcile, spider wire rejection, DBULL forward-overshoot guard, full & partial pull-around-occluded reveal) passed")
 #endif

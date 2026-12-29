@@ -18,6 +18,14 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
     didSet { view.wantsRunning = running }
   }
 
+  var collectTrainingData = false {
+    didSet { view.collectTrainingData = collectTrainingData }
+  }
+
+  func recordCorrection(dartId: Double, label: String) throws {
+    view.recordCorrection(dartId: dartId, label: label)
+  }
+
   var autoDetectEnabled: Bool = true {
     didSet { view.autoDetectEnabled = autoDetectEnabled }
   }

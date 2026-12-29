@@ -59,6 +59,7 @@ export function CameraPreviewPane({
             ref={camera.cameraRef}
             deviceId={camera.selectedDeviceId}
             running={true}
+            collectTrainingData={camera.collectTrainingData}
             autoDetectEnabled={autoDetectActive}
             autoRealignEnabled={camera.autoRealignEnabled}
             showOverlay={camera.showOverlay}
@@ -206,7 +207,7 @@ export function CameraPreviewPane({
             <View
               className={cn(
                 'rounded-xl border px-3.5 py-2.5',
-                camera.calibrating
+                camera.calibrating || camera.orienting20
                   ? 'bg-warning-soft border-warning'
                   : camera.cameraError
                     ? 'bg-danger-soft border-danger'
@@ -218,7 +219,7 @@ export function CameraPreviewPane({
               <Text
                 className={cn(
                   'text-sm',
-                  camera.calibrating
+                  camera.calibrating || camera.orienting20
                     ? 'text-warning font-bold'
                     : camera.cameraError
                       ? 'text-danger font-semibold'
@@ -229,7 +230,9 @@ export function CameraPreviewPane({
               >
                 {currentStep
                   ? `CALIBRATE ${camera.calibrationDraft.length + 1}/4 · Tap ${currentStep.wireLabel} (${currentStep.hint})`
-                  : (camera.cameraError ?? camera.statusMessage)}
+                  : camera.orienting20
+                    ? 'ORIENT BOARD · Tap anywhere inside the 20 bed on the live video'
+                    : (camera.cameraError ?? camera.statusMessage)}
               </Text>
             </View>
           )}

@@ -55,12 +55,14 @@ internal struct DartTipDetector {
   private let roiRgb: [UInt8]
   private let roiLuma: [UInt8]
   private let baseline: DartFrameBuffer
+  private let baseShift: (dx: Int, dy: Int)
+  private let board: DartHomography
   private let transpose, reverse: Bool
   private let rows, columns: Int
   private let rowStartIdx, rowEndIdx, colStartIdx, colEndIdx: Int
   private let scale: Double
   private let threshold: Int
-  private let shift: Int
+  private let transform: DartColorTransform
 
   init(
     fullWidth: Int,
@@ -69,9 +71,10 @@ internal struct DartTipDetector {
     roiRgb: [UInt8],
     roiLuma: [UInt8],
     baseline: DartFrameBuffer,
+    baseShift: (dx: Int, dy: Int) = (0, 0),
     board: DartHomography,
     threshold: Int,
-    shift: Int
+    transform: DartColorTransform
   ) {
     self.fullWidth = fullWidth
     self.fullHeight = fullHeight
@@ -79,6 +82,8 @@ internal struct DartTipDetector {
     self.roiRgb = roiRgb
     self.roiLuma = roiLuma
     self.baseline = baseline
+    self.baseShift = baseShift
+    self.board = board
     self.threshold = threshold
     let direction = board.topBoardDirectionNorm()
     let dx = direction.dx * Double(fullWidth)
@@ -109,7 +114,87 @@ internal struct DartTipDetector {
     let diameter = hypot(
       (a.normX - b.normX) * Double(fullWidth), (a.normY - b.normY) * Double(fullHeight))
     scale = min(3, max(0.45, diameter / 600))
-    self.shift = shift
+    self.transform = transform
+  }
+
+  /// Measures the local along-row perspective scale (normalized to the ~1.12 px/mm baseline)
+  /// so both steep camera foreshortening (e.g. bullseye vertically compressed 2.3x vs horizontal)
+  /// and far-edge compression tighten tracing without starving mid/near-board steel points.
+  private func localTipScale(column: Double, row: Double) -> Double {
+    let delta = 8.0
+    let (x1, y1) = point(column, row)
+    let (x2, y2) = point(column, row + delta)
+    guard
+      let m1 = board.normToBoard(normX: x1, normY: y1),
+      let m2 = board.normToBoard(normX: x2, normY: y2)
+    else {
+      return scale
+    }
+    let mmSpan = hypot(m2.xMm - m1.xMm, m2.yMm - m1.yMm)
+    guard mmSpan > 0.25 else { return scale }
+    let rowPxPerMm = delta / mmSpan
+    return min(scale, max(0.45, rowPxPerMm / 1.12))
+  }
+
+  /// Rejects chains that lie collinearly along one of the 20 calibrated radial spider wires
+  /// (e.g. sub-pixel board vibration, lighting shift, or cast shadow along a sector wire).
+  private func isRadialWireArtifact(cluster: [Run], line: Line, p75Width: Int) -> Bool {
+    guard let first = cluster.first, let last = cluster.last else { return false }
+    let mid = cluster[cluster.count / 2]
+    let r0 = Double(first.row) + 0.5
+    let r1 = Double(mid.row) + 0.5
+    let r2 = Double(last.row) + 0.5
+    let p0 = point(line.x(r0), r0)
+    let p1 = point(line.x(r1), r1)
+    let p2 = point(line.x(r2), r2)
+    guard
+      let m0 = board.normToBoard(normX: p0.0, normY: p0.1),
+      let m1 = board.normToBoard(normX: p1.0, normY: p1.1),
+      let m2 = board.normToBoard(normX: p2.0, normY: p2.1)
+    else {
+      return false
+    }
+
+    var alignedWithWire = false
+    for k in 0..<20 {
+      let rad = (-99.0 + 18.0 * Double(k)) * Double.pi / 180.0
+      let ux = cos(rad)
+      let uy = sin(rad)
+      let proj0 = m0.xMm * ux + m0.yMm * uy
+      let proj1 = m1.xMm * ux + m1.yMm * uy
+      let proj2 = m2.xMm * ux + m2.yMm * uy
+      guard proj0 >= 12.0, proj1 >= 12.0, proj2 >= 12.0 else { continue }
+      let radialSpan = max(proj0, max(proj1, proj2)) - min(proj0, min(proj1, proj2))
+      guard radialSpan >= 40.0 else { continue }
+      let perp0 = abs(-m0.xMm * uy + m0.yMm * ux)
+      let perp1 = abs(-m1.xMm * uy + m1.yMm * ux)
+      let perp2 = abs(-m2.xMm * uy + m2.yMm * ux)
+      if perp0 <= 4.0 && perp1 <= 4.0 && perp2 <= 4.0 {
+        alignedWithWire = true
+        break
+      }
+    }
+    guard alignedWithWire else { return false }
+
+    // A real dart sticking out of the board never runs diagonally (> ~19 deg) along a radial wire.
+    if abs(line.slope) > 0.35 {
+      return true
+    }
+
+    // Even on nearly vertical radial wires (e.g. 20|1, 20|5, 3|19, 3|17), a shifted 1 mm wire
+    // stays much thinner than a real 6.5-7.5 mm tungsten barrel at the local horizontal scale.
+    let cMid = line.x(r1)
+    let pMidPlus = point(cMid + 8.0, r1)
+    if let mMidPlus = board.normToBoard(normX: pMidPlus.0, normY: pMidPlus.1) {
+      let colMmSpan = hypot(mMidPlus.xMm - m1.xMm, mMidPlus.yMm - m1.yMm)
+      if colMmSpan > 0.25 {
+        let colPxPerMm = 8.0 / colMmSpan
+        if Double(p75Width) < max(5.0, 3.2 * colPxPerMm) {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   @inline(__always)
@@ -119,9 +204,11 @@ internal struct DartTipDetector {
   }
 
   @inline(__always)
-  private func fullIndex(_ column: Int, _ row: Int) -> Int {
+  private func baselineIndex(_ column: Int, _ row: Int) -> Int {
     let (fx, fy) = fullCoords(column, row)
-    return fy * fullWidth + fx
+    let x = min(fullWidth - 1, max(0, fx - baseShift.dx))
+    let y = min(fullHeight - 1, max(0, fy - baseShift.dy))
+    return y * fullWidth + x
   }
 
   @inline(__always)
@@ -145,20 +232,20 @@ internal struct DartTipDetector {
     baseRgbPtr: UnsafePointer<UInt8>
   ) -> (l1: Int, maxCh: Int) {
     let ri3 = roiIndex(column, row) * 3
-    let fi3 = fullIndex(column, row) * 3
-    let dr = abs(Int(roiRgbPtr[ri3]) - Int(baseRgbPtr[fi3]) - shift)
-    let dg = abs(Int(roiRgbPtr[ri3 + 1]) - Int(baseRgbPtr[fi3 + 1]) - shift)
-    let db = abs(Int(roiRgbPtr[ri3 + 2]) - Int(baseRgbPtr[fi3 + 2]) - shift)
-    return (dr + dg + db, max(dr, max(dg, db)))
+    let fi3 = baselineIndex(column, row) * 3
+    return transform.rgbDiff(
+      curR: Int(roiRgbPtr[ri3]), curG: Int(roiRgbPtr[ri3 + 1]), curB: Int(roiRgbPtr[ri3 + 2]),
+      baseR: Int(baseRgbPtr[fi3]), baseG: Int(baseRgbPtr[fi3 + 1]), baseB: Int(baseRgbPtr[fi3 + 2]))
   }
 
   /// Connect thin runs across small holes from wires, highlights and dark beds.
   /// Scans strictly within ROI bounds using fast contiguous pointer access.
-  private func shaft(_ roiMask: [UInt8]) -> [Run] {
+  private func shaftChains(_ roiMask: [UInt8]) -> [[Run]] {
     var runs = [Run]()
     runs.reserveCapacity(512)
-    let maxWidth = Int(23 * scale)
-    let minWidth = max(2, Int(2.5 * scale))
+    let maxWidth = Int(32 * scale)
+    // Perspective shrinks barrels at the far edge of the board (~2.5x narrower than near edge).
+    let minWidth = max(2, Int(1.4 * scale))
     let gap = max(1, Int(scale * 2))
     let maxSkip = max(3, Int(scale * 6))
     let rW = roi.width
@@ -242,32 +329,163 @@ internal struct DartTipDetector {
       }
     }
 
-    guard !runs.isEmpty, runs[best].support >= max(12, Int(30 * scale)) else { return [] }
-    var chain = [Run]()
-    var next: Int? = best
-    while let i = next {
-      chain.append(runs[i])
-      next = runs[i].previous
+    let minSupport = max(12, Int(20 * scale))
+    guard !runs.isEmpty, runs[best].support >= minSupport else { return [] }
+
+    // Bound candidate work on noisy/hand/bump frames by keeping only chain tips (runs that
+    // are not immediately extended by a higher-support run) and capping the sort input.
+    var isExtended = [Bool](repeating: false, count: runs.count)
+    for r in runs {
+      if let p = r.previous { isExtended[p] = true }
     }
-    return chain.reversed()
+    var remainingIndices = [Int]()
+    remainingIndices.reserveCapacity(64)
+    for i in runs.indices where runs[i].support >= minSupport && !isExtended[i] {
+      remainingIndices.append(i)
+    }
+    if remainingIndices.count > 96 {
+      remainingIndices.sort { runs[$0].support > runs[$1].support }
+      remainingIndices.removeSubrange(96...)
+    } else {
+      remainingIndices.sort { runs[$0].support > runs[$1].support }
+    }
+
+    // Filter off-board clutter and clearly horizontal/diagonal wire edges BEFORE counting
+    // toward the candidate cap so background cables or spider wires never starve real darts.
+    var used = [Bool](repeating: false, count: runs.count)
+    var candidates = [[Run]]()
+    let maxTipRadius = DartHomography.maxDetectionRadiusMm + 15.0
+
+    for startIdx in remainingIndices {
+      if candidates.count >= 10 { break }
+      if used[startIdx] { continue }
+      var chain = [Run]()
+      var overlaps = false
+      var next: Int? = startIdx
+      while let i = next {
+        if used[i] {
+          overlaps = true
+          break
+        }
+        chain.append(runs[i])
+        next = runs[i].previous
+      }
+      if overlaps || chain.count < minSupport { continue }
+      next = startIdx
+      while let i = next {
+        used[i] = true
+        next = runs[i].previous
+      }
+      let ordered = Array(chain.reversed())
+      if let tipRun = ordered.first, let tailRun = ordered.last {
+        let rowSpan = max(1, tailRun.row - tipRun.row)
+        if abs(tailRun.centre - tipRun.centre) > Double(rowSpan) * 1.1 {
+          continue
+        }
+        let (tx, ty) = point(tipRun.centre, Double(tipRun.row) + 0.5)
+        if let mm = board.normToBoard(normX: tx, normY: ty), hypot(mm.xMm, mm.yMm) > maxTipRadius {
+          continue
+        }
+      }
+      candidates.append(ordered)
+    }
+    return candidates
   }
 
-  func detect(roiMask: [UInt8]) -> Detection? {
-    let chain = shaft(roiMask)
-    guard var line = Line(chain, scale: scale) else { return nil }
-    var inliers = chain
-    for tolerance in [5.0, 2.5, 1.6] {
-      let next = chain.filter {
-        abs($0.centre - line.x(Double($0.row) + 0.5)) <= max(1.0, tolerance * scale)
+  func detect(
+    roiMask: [UInt8],
+    allowFallthrough: Bool = false,
+    isExcluded: ((Detection, Double, Double) -> Bool)? = nil
+  ) -> Detection? {
+    for chain in shaftChains(roiMask) {
+      if let det = detectFromChain(chain, roiMask: roiMask),
+        let mm = board.normToBoard(normX: det.x, normY: det.y),
+        hypot(mm.xMm, mm.yMm) <= DartHomography.maxDetectionRadiusMm
+      {
+        if let isExcluded, isExcluded(det, mm.xMm, mm.yMm) {
+          continue
+        }
+        return det
+      } else if !allowFallthrough {
+        return nil
       }
-      guard let fit = Line(next, scale: scale) else { return nil }
-      line = fit
-      inliers = next
     }
-    guard let first = inliers.first, let last = inliers.last,
-      abs(line.slope) < 1.3, inliers.count >= max(12, Int(26 * scale)),
-      inliers.count * 2 > last.row - first.row
-    else { return nil }
+    return nil
+  }
+
+  private func fitDenseBarrel(_ chain: [Run]) -> (line: Line, inliers: [Run])? {
+    let minInliers = max(12, Int(18 * scale))
+    let maxClusterGap = max(14, Int(18 * scale))
+
+    func fitFromSeed(_ seed: [Run]) -> (line: Line, inliers: [Run], score: Double)? {
+      guard var line = Line(seed, scale: scale) else { return nil }
+      var inliers = chain
+      for tolerance in [5.0, 2.5, 1.6] {
+        let next = chain.filter {
+          abs($0.centre - line.x(Double($0.row) + 0.5)) <= max(1.0, tolerance * scale)
+        }
+        guard let fit = Line(next, scale: scale) else { return nil }
+        line = fit
+        inliers = next
+      }
+
+      // Split inliers at large row gaps and score each surviving cluster, favoring
+      // tip-side dense barrel clusters with real width transition over flight-edge wings.
+      var bestResult: (line: Line, inliers: [Run], score: Double)?
+      var clusterStart = 0
+      let chainStartRow = chain.first?.row ?? 0
+      for i in inliers.indices {
+        let isEnd = i + 1 == inliers.count
+        let hasGap = !isEnd && (inliers[i + 1].row - inliers[i].row > maxClusterGap)
+        if isEnd || hasGap {
+          let cluster = Array(inliers[clusterStart...i])
+          clusterStart = i + 1
+          guard cluster.count >= minInliers,
+            let refined = Line(cluster, scale: scale),
+            let first = cluster.first, let last = cluster.last,
+            abs(refined.slope) < 0.85,
+            cluster.count * 2 > last.row - first.row
+          else { continue }
+          let sortedWidths = cluster.map(\.width).sorted()
+          let narrow = sortedWidths.first ?? 0
+          let wide = sortedWidths.last ?? 0
+          let p10 = sortedWidths[sortedWidths.count / 10]
+          let p75 = sortedWidths[(sortedWidths.count * 3) / 4]
+          let p90 = sortedWidths[(sortedWidths.count * 9) / 10]
+          guard wide > narrow + 1,
+            p90 >= p10 + 2 || p75 >= max(6, Int(round(4.5 * scale))),
+            !isRadialWireArtifact(cluster: cluster, line: refined, p75Width: p75)
+          else { continue }
+          let density = Double(cluster.count) / Double(max(1, last.row - first.row + 1))
+          let tipProximity = 1.0 / (1.0 + Double(max(0, first.row - chainStartRow)) / (80.0 * scale))
+          let score = Double(cluster.count) * density * (0.6 + 0.4 * tipProximity)
+          if bestResult == nil || score > bestResult!.score {
+            bestResult = (refined, cluster, score)
+          }
+        }
+      }
+      return bestResult
+    }
+
+    if let fullFit = fitFromSeed(chain) {
+      return (fullFit.line, fullFit.inliers)
+    }
+    // If a wide or translucent flight pulled the initial line away from the barrel,
+    // re-seed from the tip-side prefix (works for both long and shorter far-edge chains).
+    if chain.count >= minInliers + 6 {
+      let barrelPrefix = max(minInliers, min(Int(110 * scale), chain.count * 2 / 3))
+      if barrelPrefix < chain.count, let prefixFit = fitFromSeed(Array(chain.prefix(barrelPrefix))) {
+        return (prefixFit.line, prefixFit.inliers)
+      }
+    }
+    return nil
+  }
+
+  private func detectFromChain(_ chain: [Run], roiMask: [UInt8]) -> Detection? {
+    guard let fitted = fitDenseBarrel(chain) else { return nil }
+    let line = fitted.line
+    let inliers = fitted.inliers
+    guard let first = inliers.first, let last = inliers.last else { return nil }
 
     // A flat strip of uniform width (e.g. a shifted wire) lacks the transition
     // between the thin point, wider barrel and shaft.
@@ -284,6 +502,7 @@ internal struct DartTipDetector {
     else { return nil }
 
     let startRow = inliers[start].row
+    let tipScale = localTipScale(column: line.x(Double(startRow) + 0.5), row: Double(startRow) + 0.5)
     let half = max(1, Int(1.6 * scale))
     let searchRadius = max(2, Int(round(2.5 * scale)))
     let flank = max(3, Int(4 * scale))
@@ -300,6 +519,7 @@ internal struct DartTipDetector {
       let row: Int
       let peakX: Double
       let netL1: Double
+      let baseLuma: Int
       let isNeedle: Bool
       let isStrongNeedle: Bool
     }
@@ -322,7 +542,6 @@ internal struct DartTipDetector {
                 let rb = rPtr.baseAddress,
                 let lb = lPtr.baseAddress,
                 let bb = bPtr.baseAddress,
-                let blb = blPtr.baseAddress,
                 let mb = mPtr.baseAddress
               else { return }
 
@@ -377,10 +596,11 @@ internal struct DartTipDetector {
 
                 for col in (peakCol - half)...(peakCol + half) {
                   let ri = roiIndex(col, row)
-                  let fi = fullIndex(col, row)
+                  let fi3 = baselineIndex(col, row) * 3
                   if mb[ri] != 0 { strongCount += 1 }
                   let curL = Int(lb[ri])
-                  let baseL = Int(blb[fi]) + shift
+                  let baseL = transform.predictLuma(
+                    baseR: Int(bb[fi3]), baseG: Int(bb[fi3 + 1]), baseB: Int(bb[fi3 + 2]))
                   let darkDelta = baseL - curL
                   if darkDelta >= minDarkening && (sidesLuma - curL >= 7 || darkDelta >= threshold * 2) {
                     darkCount += 1
@@ -416,11 +636,16 @@ internal struct DartTipDetector {
                   && netL1 >= bridgeStrongL1
                   && Double(coreBestMaxCh) >= Double(threshold)
 
+                let peakFi3 = baselineIndex(peakCol, row) * 3
+                let peakBaseLuma = transform.predictLuma(
+                  baseR: Int(bb[peakFi3]), baseG: Int(bb[peakFi3 + 1]), baseB: Int(bb[peakFi3 + 2]))
+
                 profile.append(
                   RowSample(
                     row: row,
                     peakX: subPeakX,
                     netL1: netL1,
+                    baseLuma: peakBaseLuma,
                     isNeedle: isNeedle,
                     isStrongNeedle: isStrongNeedle))
               }
@@ -436,11 +661,17 @@ internal struct DartTipDetector {
     // while real multi-row dark needles on black sisal always pass through cleanly.
     var bestIdx = -1
     var weakRows = 0
+    let minResumeL1 = Double(max(55, threshold * 2))
     for i in profile.indices {
       let s = profile[i]
       if s.isNeedle {
+        let strongEnough = s.baseLuma < 50 || s.netL1 >= minResumeL1
+        let nextConfirmed =
+          i + 1 < profile.count
+          && profile[i + 1].isNeedle
+          && (profile[i + 1].baseLuma < 50 || profile[i + 1].netL1 >= minResumeL1)
         let confirmedAfterGap =
-          weakRows == 0 || s.isStrongNeedle || (i + 1 < profile.count && profile[i + 1].isNeedle)
+          weakRows == 0 || s.isStrongNeedle || (strongEnough && nextConfirmed)
         if confirmedAfterGap {
           bestIdx = i
           weakRows = 0
@@ -456,22 +687,33 @@ internal struct DartTipDetector {
 
     // Pass 2: Black-on-black gap bridge!
     // If a sustained, high-contrast, narrow needle segment (>= 4 consecutive strong rows)
-    // appears along the extrapolated barrel axis within physical point length, bridge to it!
+    // appears along the extrapolated barrel axis within physical point length, bridge to it —
+    // BUT never bridge across colored or bright sisal (red DBULL, green BULL, rings, cream;
+    // baseLuma >= 62): a steel needle has clear contrast on non-black beds and cannot vanish
+    // across 5+ colored rows only to reappear on a bull/spider wire ahead.
     let headWidth = inliers[start...].prefix(5).map(\.width).min() ?? wide
-    let maxBridgeIdx = min(profile.count - 1, Int(44 * scale))
+    let maxBridgeIdx = min(profile.count - 1, Int(34 * tipScale))
     if bestIdx + 4 < maxBridgeIdx {
       var runLen = 0
+      var brightGapRows = 0
       var bridgeEnd = -1
       var i = max(0, bestIdx + 1)
       while i <= maxBridgeIdx {
         if profile[i].isStrongNeedle {
           runLen += 1
+          brightGapRows = 0
           if runLen >= 4 {
             bridgeEnd = i
           }
         } else {
           if bridgeEnd >= 0 { break }
           runLen = 0
+          if !profile[i].isNeedle && profile[i].baseLuma >= 62 {
+            brightGapRows += 1
+            if brightGapRows >= 5 { break }
+          } else {
+            brightGapRows = 0
+          }
         }
         i += 1
       }
@@ -482,8 +724,13 @@ internal struct DartTipDetector {
         while j < profile.count {
           let s = profile[j]
           if s.isNeedle {
+            let strongEnough = s.baseLuma < 50 || s.netL1 >= minResumeL1
+            let nextConfirmed =
+              j + 1 < profile.count
+              && profile[j + 1].isNeedle
+              && (profile[j + 1].baseLuma < 50 || profile[j + 1].netL1 >= minResumeL1)
             let confirmed =
-              tailWeak == 0 || s.isStrongNeedle || (j + 1 < profile.count && profile[j + 1].isNeedle)
+              tailWeak == 0 || s.isStrongNeedle || (strongEnough && nextConfirmed)
             if confirmed {
               bestIdx = j
               tailWeak = 0

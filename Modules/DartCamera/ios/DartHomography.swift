@@ -1,6 +1,9 @@
 internal import Foundation
 
 internal struct DartHomography: Sendable {
+  /// Shared maximum board detection radius (includes full Blade 6 black surround).
+  static let maxDetectionRadiusMm: Double = 245.0
+
   /// Standard 4 orthogonal outer-double wire intersections (radius = 170 mm):
   /// 1) 5|20 (-99 deg), 2) 13|6 (-9 deg), 3) 17|3 (+81 deg), 4) 8|11 (+171 deg)
   static let canonicalWirePointsMm: [(Double, Double)] = {
@@ -42,7 +45,7 @@ internal struct DartHomography: Sendable {
       return nil
     }
     // Reject a projective horizon inside the area used for detection.
-    guard abs(inverse[8]) > 215 * hypot(inverse[6], inverse[7]) else { return nil }
+    guard abs(inverse[8]) > Self.maxDetectionRadiusMm * hypot(inverse[6], inverse[7]) else { return nil }
     self.normToMm = forward
     self.mmToNorm = inverse
     self.anchorPoints = calibrationPoints
@@ -68,9 +71,28 @@ internal struct DartHomography: Sendable {
     return (x, y)
   }
 
-  /// Direction in normalized video coordinates pointing toward the top of the board (D20),
-  /// where the single top-ring camera is mounted.
+  /// Direction in normalized video coordinates pointing toward the camera-near edge of the board
+  /// (the direction dart tips point relative to their shafts/flights under perspective).
+  /// Derived automatically from the homography's projective depth gradient so top-, bottom-,
+  /// and side-mounted cameras all scan darts tip-first.
   func topBoardDirectionNorm() -> (dx: Double, dy: Double) {
+    let m = mmToNorm
+    let sign = m[8] >= 0 ? 1.0 : -1.0
+    let wx = m[6] * sign
+    let wy = m[7] * sign
+    let wLen = hypot(wx, wy)
+    if wLen > 1e-6,
+      let near = boardToNorm(xMm: -170.0 * wx / wLen, yMm: -170.0 * wy / wLen),
+      let far = boardToNorm(xMm: 170.0 * wx / wLen, yMm: 170.0 * wy / wLen)
+    {
+      let dx = near.normX - far.normX
+      let dy = near.normY - far.normY
+      let len = hypot(dx, dy)
+      if len > 1e-6 {
+        return (dx / len, dy / len)
+      }
+    }
+
     guard
       let top = boardToNorm(xMm: 0.0, yMm: -170.0),
       let bottom = boardToNorm(xMm: 0.0, yMm: 170.0)

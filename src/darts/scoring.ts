@@ -203,3 +203,45 @@ export function applyHomography(h: readonly number[], pt: Point2D): Point2D | nu
     y: ((h[3] ?? 0) * pt.x + (h[4] ?? 0) * pt.y + (h[5] ?? 0)) / w,
   }
 }
+
+/**
+ * Rotates a 4-point calibration homography clockwise by `deltaDeg` on the board plane
+ * (e.g. a multiple of 36° after Auto Rings so the tapped bed becomes 20).
+ */
+export function rotateCalibrationAnchors(
+  anchors: readonly { normX: number; normY: number }[],
+  deltaDeg: number
+): { normX: number; normY: number }[] | null {
+  if (anchors.length !== 4) return null
+  const [a0, a1, a2, a3] = anchors
+  const [c0, c1, c2, c3] = CALIBRATION_WIRE_STEPS
+  if (!a0 || !a1 || !a2 || !a3 || !c0 || !c1 || !c2 || !c3) return null
+
+  const boardToNorm = solveHomography(
+    [
+      { x: c0.xMm, y: c0.yMm },
+      { x: c1.xMm, y: c1.yMm },
+      { x: c2.xMm, y: c2.yMm },
+      { x: c3.xMm, y: c3.yMm },
+    ],
+    [
+      { x: a0.normX, y: a0.normY },
+      { x: a1.normX, y: a1.normY },
+      { x: a2.normX, y: a2.normY },
+      { x: a3.normX, y: a3.normY },
+    ]
+  )
+  if (!boardToNorm) return null
+
+  const out: { normX: number; normY: number }[] = []
+  for (const step of CALIBRATION_WIRE_STEPS) {
+    const rad = ((step.angleDeg + deltaDeg) * Math.PI) / 180
+    const pt = applyHomography(boardToNorm, {
+      x: BOARD_RADII_MM.outerDouble * Math.cos(rad),
+      y: BOARD_RADII_MM.outerDouble * Math.sin(rad),
+    })
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null
+    out.push({ normX: pt.x, normY: pt.y })
+  }
+  return out
+}

@@ -4,6 +4,12 @@ internal import Foundation
   internal import CoreVideo
 #endif
 
+@inline(__always)
+internal func dartLuma(_ r: Int, _ g: Int, _ b: Int) -> UInt8 {
+  let weighted: Int = r * 77 + g * 150 + b * 29
+  return UInt8(weighted >> 8)
+}
+
 internal struct DartPixelRect: Sendable {
   let minX: Int
   let minY: Int
@@ -154,7 +160,7 @@ internal struct DartMotionGrid {
 
                 for i in 0..<n {
                   let p = Int(yb[i]) * bytesPerRow + (Int(xb[i]) << 2)
-                  let cur = UInt8((Int(bytes[p + 2]) * 77 + Int(bytes[p + 1]) * 150 + Int(bytes[p]) * 29) >> 8)
+                  let cur = dartLuma(Int(bytes[p + 2]), Int(bytes[p + 1]), Int(bytes[p]))
                   ob[i] = cur
                   let diff = Int(cur) - Int(pb[i])
                   if diff > 18 || diff < -18 {
@@ -195,7 +201,7 @@ internal struct DartMotionGrid {
             let r = Int(bytes[p + 2])
             let g = Int(bytes[p + 1])
             let b = Int(bytes[p])
-            ob[i] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+            ob[i] = dartLuma(r, g, b)
           }
         }
       }
@@ -331,7 +337,7 @@ internal struct DartMotionGrid {
 
 #if canImport(CoreVideo)
   internal struct DartCameraFrame: DartFrameSource {
-    private let pixelBuffer: CVPixelBuffer
+    let pixelBuffer: CVPixelBuffer
     let width, height: Int
 
     init?(_ pixelBuffer: CVPixelBuffer) {
@@ -408,7 +414,7 @@ internal struct DartFrameBuffer: Sendable, DartFrameSource {
             rb[i3] = UInt8(r)
             rb[i3 + 1] = UInt8(g)
             rb[i3 + 2] = UInt8(b)
-            lb[i] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+            lb[i] = dartLuma(r, g, b)
           }
         }
       }
@@ -453,7 +459,7 @@ internal struct DartFrameBuffer: Sendable, DartFrameSource {
             rb[di3] = UInt8(r)
             rb[di3 + 1] = UInt8(g)
             rb[di3 + 2] = UInt8(b)
-            lb[di] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+            lb[di] = dartLuma(r, g, b)
           }
         }
       }
@@ -500,7 +506,7 @@ internal struct DartFrameBuffer: Sendable, DartFrameSource {
                   dr[di * 3] = UInt8(r)
                   dr[di * 3 + 1] = UInt8(g)
                   dr[di * 3 + 2] = UInt8(b)
-                  dl[di] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+                  dl[di] = dartLuma(r, g, b)
                 }
               }
             }
@@ -574,5 +580,394 @@ internal struct DartFrameBuffer: Sendable, DartFrameSource {
     return abs(Int(rgb[p]) - Int(other.rgb[p]) - shift) >= threshold
       || abs(Int(rgb[p + 1]) - Int(other.rgb[p + 1]) - shift) >= threshold
       || abs(Int(rgb[p + 2]) - Int(other.rgb[p + 2]) - shift) >= threshold
+  }
+
+  func changed(
+    at i: Int,
+    from other: DartFrameBuffer,
+    transform: DartColorTransform,
+    threshold: Int
+  ) -> Bool {
+    let p = i * 3
+    return transform.diffExceeded(
+      curR: Int(rgb[p]), curG: Int(rgb[p + 1]), curB: Int(rgb[p + 2]),
+      baseR: Int(other.rgb[p]), baseG: Int(other.rgb[p + 1]), baseB: Int(other.rgb[p + 2]),
+      threshold: threshold)
+  }
+
+  /// Estimates per-channel affine (gain + offset) exposure & white-balance drift
+  /// between `self` and `other` using sparse dark/bright medians.
+  func colorTransform(from other: DartFrameBuffer) -> DartColorTransform {
+    let n = luma.count
+    let step = max(251, n / 2048)
+    var acc = DartColorTransformEstimator()
+    rgb.withUnsafeBufferPointer { aPtr in
+      other.rgb.withUnsafeBufferPointer { bPtr in
+        guard let ab = aPtr.baseAddress, let bb = bPtr.baseAddress else { return }
+        var i = 0
+        while i < n {
+          let i3 = i * 3
+          acc.add(
+            curR: Int(ab[i3]), curG: Int(ab[i3 + 1]), curB: Int(ab[i3 + 2]),
+            baseR: Int(bb[i3]), baseG: Int(bb[i3 + 1]), baseB: Int(bb[i3 + 2]))
+          i += step
+        }
+      }
+    }
+    return acc.solve()
+  }
+
+  /// Estimates per-channel affine (gain + offset) exposure & white-balance drift
+  /// directly from BGRA against `other` without decoding the full frame.
+  static func colorTransformBGRA(
+    _ bgra: UnsafePointer<UInt8>,
+    width: Int,
+    height: Int,
+    bytesPerRow: Int,
+    from other: DartFrameBuffer
+  ) -> DartColorTransform {
+    let n = width * height
+    let step = max(251, n / 2048)
+    var acc = DartColorTransformEstimator()
+    other.rgb.withUnsafeBufferPointer { bPtr in
+      guard let bb = bPtr.baseAddress else { return }
+      var i = 0
+      while i < n {
+        let y = i / width
+        let x = i - y * width
+        let p = y * bytesPerRow + (x << 2)
+        let i3 = i * 3
+        acc.add(
+          curR: Int(bgra[p + 2]), curG: Int(bgra[p + 1]), curB: Int(bgra[p]),
+          baseR: Int(bb[i3]), baseG: Int(bb[i3 + 1]), baseB: Int(bb[i3 + 2]))
+        i += step
+      }
+    }
+    return acc.solve()
+  }
+
+  /// Estimates small integer camera/board translation `(dx, dy)` in `-4...4` where
+  /// `self(x, y) ≈ other(x - dx, y - dy)` using sparse board-grid samples (< 0.5 ms).
+  func estimateShift(
+    from other: DartFrameBuffer,
+    grid: DartMotionGrid,
+    lumaShift: Int = 0
+  ) -> (dx: Int, dy: Int) {
+    guard width == other.width, height == other.height, grid.sampleCount >= 64 else { return (0, 0) }
+    let w = width
+    let h = height
+    let step = max(1, grid.sampleCount / 1000)
+
+    return luma.withUnsafeBufferPointer { cPtr in
+      other.luma.withUnsafeBufferPointer { bPtr in
+        grid.xs.withUnsafeBufferPointer { xPtr in
+          grid.ys.withUnsafeBufferPointer { yPtr in
+            guard
+              let cb = cPtr.baseAddress,
+              let bb = bPtr.baseAddress,
+              let xb = xPtr.baseAddress,
+              let yb = yPtr.baseAddress
+            else { return (0, 0) }
+
+            func sad(_ dx: Int, _ dy: Int) -> Double {
+              var sum = 0
+              var count = 0
+              var i = 0
+              let n = grid.sampleCount
+              while i < n {
+                let x = Int(xb[i])
+                let y = Int(yb[i])
+                let bx = x - dx
+                let by = y - dy
+                if bx >= 0 && bx < w && by >= 0 && by < h {
+                  let d = Int(cb[y * w + x]) - Int(bb[by * w + bx]) - lumaShift
+                  sum += d >= 0 ? d : -d
+                  count += 1
+                }
+                i += step
+              }
+              return count > 0 ? Double(sum) / Double(count) : 255.0
+            }
+
+            let sad0 = sad(0, 0)
+            if sad0 <= 3.0 { return (0, 0) }
+
+            var bestDx = 0
+            var bestDy = 0
+            var bestSad = sad0
+
+            for dy in stride(from: -4, through: 4, by: 2) {
+              for dx in stride(from: -4, through: 4, by: 2) {
+                if dx == 0 && dy == 0 { continue }
+                let s = sad(dx, dy)
+                if s < bestSad {
+                  bestSad = s
+                  bestDx = dx
+                  bestDy = dy
+                }
+              }
+            }
+
+            let cDx = bestDx
+            let cDy = bestDy
+            for dy in max(-4, cDy - 1)...min(4, cDy + 1) {
+              for dx in max(-4, cDx - 1)...min(4, cDx + 1) {
+                let s = sad(dx, dy)
+                if s < bestSad {
+                  bestSad = s
+                  bestDx = dx
+                  bestDy = dy
+                }
+              }
+            }
+
+            if bestSad < sad0 * 0.72 && (sad0 - bestSad) >= 1.5 {
+              return (bestDx, bestDy)
+            }
+            return (0, 0)
+          }
+        }
+      }
+    }
+  }
+
+  /// Estimates small integer camera/board translation `(dx, dy)` in `-4...4` directly from BGRA
+  /// where `bgra(x, y) ≈ other(x - dx, y - dy)` (< 0.5 ms).
+  static func estimateShiftBGRA(
+    _ bgra: UnsafePointer<UInt8>,
+    width: Int,
+    height: Int,
+    bytesPerRow: Int,
+    from other: DartFrameBuffer,
+    grid: DartMotionGrid,
+    lumaShift: Int = 0
+  ) -> (dx: Int, dy: Int) {
+    guard width == other.width, height == other.height, grid.sampleCount >= 64 else { return (0, 0) }
+    let w = width
+    let h = height
+    let step = max(1, grid.sampleCount / 1000)
+
+    // Pre-sample the ~1000 BGRA luma values once so all candidate offsets reuse them in L1 cache.
+    var sx = [Int]()
+    var sy = [Int]()
+    var curL = [Int]()
+    let estCount = (grid.sampleCount + step - 1) / step
+    sx.reserveCapacity(estCount)
+    sy.reserveCapacity(estCount)
+    curL.reserveCapacity(estCount)
+
+    grid.xs.withUnsafeBufferPointer { xPtr in
+      grid.ys.withUnsafeBufferPointer { yPtr in
+        guard let xb = xPtr.baseAddress, let yb = yPtr.baseAddress else { return }
+        var i = 0
+        while i < grid.sampleCount {
+          let x = Int(xb[i])
+          let y = Int(yb[i])
+          let p = y * bytesPerRow + (x << 2)
+          let l = (Int(bgra[p + 2]) * 77 + Int(bgra[p + 1]) * 150 + Int(bgra[p]) * 29) >> 8
+          sx.append(x)
+          sy.append(y)
+          curL.append(l - lumaShift)
+          i += step
+        }
+      }
+    }
+
+    let m = sx.count
+    guard m >= 32 else { return (0, 0) }
+
+    return other.luma.withUnsafeBufferPointer { bPtr in
+      guard let bb = bPtr.baseAddress else { return (0, 0) }
+
+      func sad(_ dx: Int, _ dy: Int) -> Double {
+        var sum = 0
+        var count = 0
+        for i in 0..<m {
+          let bx = sx[i] - dx
+          let by = sy[i] - dy
+          if bx >= 0 && bx < w && by >= 0 && by < h {
+            let d = curL[i] - Int(bb[by * w + bx])
+            sum += d >= 0 ? d : -d
+            count += 1
+          }
+        }
+        return count > 0 ? Double(sum) / Double(count) : 255.0
+      }
+
+      let sad0 = sad(0, 0)
+      if sad0 <= 3.0 { return (0, 0) }
+
+      var bestDx = 0
+      var bestDy = 0
+      var bestSad = sad0
+
+      for dy in stride(from: -4, through: 4, by: 2) {
+        for dx in stride(from: -4, through: 4, by: 2) {
+          if dx == 0 && dy == 0 { continue }
+          let s = sad(dx, dy)
+          if s < bestSad {
+            bestSad = s
+            bestDx = dx
+            bestDy = dy
+          }
+        }
+      }
+
+      let cDx = bestDx
+      let cDy = bestDy
+      for dy in max(-4, cDy - 1)...min(4, cDy + 1) {
+        for dx in max(-4, cDx - 1)...min(4, cDx + 1) {
+          let s = sad(dx, dy)
+          if s < bestSad {
+            bestSad = s
+            bestDx = dx
+            bestDy = dy
+          }
+        }
+      }
+
+      if bestSad < sad0 * 0.72 && (sad0 - bestSad) >= 1.5 {
+        return (bestDx, bestDy)
+      }
+      return (0, 0)
+    }
+  }
+}
+
+/// Fixed-point per-channel affine transform (cur ≈ clamp(base * gain / 256 + off, 0...255))
+/// that cancels auto-exposure gain and auto-white-balance drift on USB-C webcams.
+internal struct DartColorTransform: Sendable {
+  static let identity = DartColorTransform(
+    gR: 256, oR: 0, gG: 256, oG: 0, gB: 256, oB: 0, lumaShift: 0)
+
+  let gR: Int, oR: Int
+  let gG: Int, oG: Int
+  let gB: Int, oB: Int
+  let lumaShift: Int
+
+  @inline(__always)
+  func predictR(_ baseR: Int) -> Int {
+    max(0, min(255, ((baseR * gR) >> 8) + oR))
+  }
+
+  @inline(__always)
+  func predictG(_ baseG: Int) -> Int {
+    max(0, min(255, ((baseG * gG) >> 8) + oG))
+  }
+
+  @inline(__always)
+  func predictB(_ baseB: Int) -> Int {
+    max(0, min(255, ((baseB * gB) >> 8) + oB))
+  }
+
+  @inline(__always)
+  func predictLuma(baseR: Int, baseG: Int, baseB: Int) -> Int {
+    let r = predictR(baseR)
+    let g = predictG(baseG)
+    let b = predictB(baseB)
+    return (r * 77 + g * 150 + b * 29) >> 8
+  }
+
+  @inline(__always)
+  func rgbDiff(
+    curR: Int, curG: Int, curB: Int,
+    baseR: Int, baseG: Int, baseB: Int
+  ) -> (l1: Int, maxCh: Int) {
+    let dr = abs(curR - predictR(baseR))
+    let dg = abs(curG - predictG(baseG))
+    let db = abs(curB - predictB(baseB))
+    return (dr + dg + db, max(dr, max(dg, db)))
+  }
+
+  @inline(__always)
+  func diffExceeded(
+    curR: Int, curG: Int, curB: Int,
+    baseR: Int, baseG: Int, baseB: Int,
+    threshold: Int
+  ) -> Bool {
+    if abs(curR - predictR(baseR)) >= threshold { return true }
+    if abs(curG - predictG(baseG)) >= threshold { return true }
+    return abs(curB - predictB(baseB)) >= threshold
+  }
+}
+
+private struct DartColorTransformEstimator {
+  private struct ChannelAcc {
+    var darkDiff = [Int](repeating: 0, count: 511)
+    var brightDiff = [Int](repeating: 0, count: 511)
+    var allDiff = [Int](repeating: 0, count: 511)
+    var darkBaseSum = 0
+    var darkCount = 0
+    var brightBaseSum = 0
+    var brightCount = 0
+    var allCount = 0
+
+    mutating func add(cur: Int, base: Int) {
+      let d = cur - base + 255
+      allDiff[d] += 1
+      allCount += 1
+      // Ignore clipped highlights when estimating exposure gain slope.
+      guard base <= 246 && cur <= 246 else { return }
+      if base < 85 {
+        darkDiff[d] += 1
+        darkBaseSum += base
+        darkCount += 1
+      } else if base >= 115 {
+        brightDiff[d] += 1
+        brightBaseSum += base
+        brightCount += 1
+      }
+    }
+
+    private func median(_ hist: [Int], count: Int) -> Int {
+      guard count > 0 else { return 0 }
+      var cum = 0
+      let half = count >> 1
+      for i in 0..<511 {
+        cum += hist[i]
+        if cum > half { return i - 255 }
+      }
+      return 0
+    }
+
+    func solve() -> (gainQ8: Int, off: Int, overallShift: Int) {
+      let overall = median(allDiff, count: allCount)
+      if darkCount >= 24 && brightCount >= 24 {
+        let dBase = Double(darkBaseSum) / Double(darkCount)
+        let bBase = Double(brightBaseSum) / Double(brightCount)
+        let span = bBase - dBase
+        if span >= 40.0 {
+          let dOff = Double(median(darkDiff, count: darkCount))
+          let bOff = Double(median(brightDiff, count: brightCount))
+          let rawGain = 1.0 + (bOff - dOff) / span
+          let gain = min(1.55, max(0.65, rawGain))
+          let off = min(65.0, max(-65.0, dOff - (gain - 1.0) * dBase))
+          return (Int(round(gain * 256.0)), Int(round(off)), overall)
+        }
+      }
+      return (256, overall, overall)
+    }
+  }
+
+  private var r = ChannelAcc()
+  private var g = ChannelAcc()
+  private var b = ChannelAcc()
+
+  mutating func add(curR: Int, curG: Int, curB: Int, baseR: Int, baseG: Int, baseB: Int) {
+    r.add(cur: curR, base: baseR)
+    g.add(cur: curG, base: baseG)
+    b.add(cur: curB, base: baseB)
+  }
+
+  func solve() -> DartColorTransform {
+    let sr = r.solve()
+    let sg = g.solve()
+    let sb = b.solve()
+    let luma = (sr.overallShift * 77 + sg.overallShift * 150 + sb.overallShift * 29) >> 8
+    return DartColorTransform(
+      gR: sr.gainQ8, oR: sr.off,
+      gG: sg.gainQ8, oG: sg.off,
+      gB: sb.gainQ8, oB: sb.off,
+      lumaShift: luma)
   }
 }

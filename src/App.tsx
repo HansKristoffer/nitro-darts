@@ -10,6 +10,7 @@ import {
   addCameraDartToSession,
   addManualDartToSession,
   adjustDartInSession,
+  advanceOnBoardClear,
   advanceTurnInSession,
   buildCompletedMatchRecord,
   createMatchSession,
@@ -231,6 +232,19 @@ export function App() {
     const snap = evaluateMatch(cur)
     if (snap.isFinished) return
 
+    // A fallen dart and early retrieval can look identical to one camera.
+    const advanced = advanceOnBoardClear(cur)
+    if (advanced === cur) {
+      if (cur.currentVisitDarts.length > 0) {
+        showToast({
+          title: 'Board cleared early',
+          description: 'Check the score. Continue throwing or tap End Turn.',
+          durationMs: 3500,
+        })
+      }
+      return
+    }
+
     // Save any pending corrected visit before advancing
     if (cur.currentVisitDarts.some((d) => d.corrected)) {
       void camera.saveEvalPhoto({
@@ -241,13 +255,9 @@ export function App() {
       })
     }
 
-    // Automatically advance to the next player when the darts are pulled!
-    if (snap.awaitingTurnAdvance || cur.currentVisitDarts.length > 0) {
-      const advanced = advanceTurnInSession(cur)
-      matchSessionRef.current = advanced
-      setMatchSession(advanced)
-      device.impact('light')
-    }
+    matchSessionRef.current = advanced
+    setMatchSession(advanced)
+    device.impact('light')
   }, [camera, getPlayerName])
 
   // Manual Dart Entry, Score Adjustment (with auto Photos eval export!), Turn Advance, Undo
@@ -277,6 +287,11 @@ export function App() {
         target.turnIndex === null
           ? next.currentVisitDarts
           : (next.turns[target.turnIndex]?.darts ?? [])
+
+      const edited = updatedDarts[target.slotIndex]
+      if (camera.collectTrainingData && edited?.detected) {
+        camera.cameraRef.current?.recordCorrection(edited.detected.id, edited.label)
+      }
 
       const hasCameraCorrection = updatedDarts.some(
         (d) => d.source === 'camera' && d.corrected
@@ -349,7 +364,7 @@ export function App() {
         : 'hidden'
 
   const autoDetectActive =
-    camera.autoDetectPref &&
+    camera.autoDetectPref && !camera.orienting20 && !camera.calibrating &&
     ((route === 'match' && hasLiveMatch) || route === 'camera')
 
   return (
