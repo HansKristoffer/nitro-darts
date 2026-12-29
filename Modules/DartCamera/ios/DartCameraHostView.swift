@@ -6,8 +6,14 @@ internal import NitroModules
 internal import UIKit
 
 internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleBufferDelegate {
+  override class var layerClass: AnyClass {
+    AVCaptureVideoPreviewLayer.self
+  }
+
   private let session = AVCaptureSession()
-  private let previewLayer: AVCaptureVideoPreviewLayer
+  private var previewLayer: AVCaptureVideoPreviewLayer {
+    layer as! AVCaptureVideoPreviewLayer
+  }
   private let overlayLayer = DartBoardOverlayLayer()
   private let sessionQueue = DispatchQueue(label: "com.nitrodarts.camera.session")
   private let videoQueue = DispatchQueue(label: "com.nitrodarts.camera.vision")
@@ -19,6 +25,11 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   private var connectObserver: NSObjectProtocol?
   private var disconnectObserver: NSObjectProtocol?
   private var orientationObserver: NSObjectProtocol?
+  private var rotationCoordinatorStorage: AnyObject?
+  private var previewRotationObservation: NSKeyValueObservation?
+  private var overlayResyncWorkItem: DispatchWorkItem?
+  private var cachedHomography: DartHomography?
+  private var cachedMarkers: [DartVisionMarker] = []
 
   private var isExposureLocked = false
   private var isFocusLocked = false
@@ -44,7 +55,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   }
 
   var showOverlay: Bool = true {
-    didSet { refreshOverlayOnMain() }
+    didSet { redrawOverlaySynchronously() }
   }
 
   var lockCameraControls: Bool = true {
@@ -98,13 +109,12 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   var onCameraError: (any Callback<(String), Void>)?
 
   override init(frame: CGRect) {
-    self.previewLayer = AVCaptureVideoPreviewLayer(session: session)
     super.init(frame: frame)
     backgroundColor = .black
     clipsToBounds = true
 
+    previewLayer.session = session
     previewLayer.videoGravity = .resizeAspect
-    layer.addSublayer(previewLayer)
     layer.addSublayer(overlayLayer)
 
     let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -118,6 +128,8 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   }
 
   deinit {
+    previewRotationObservation?.invalidate()
+    overlayResyncWorkItem?.cancel()
     if let connectObserver {
       NotificationCenter.default.removeObserver(connectObserver)
     }
@@ -137,10 +149,16 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    previewLayer.frame = bounds
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     overlayLayer.frame = bounds
-    updatePreviewOrientation()
-    refreshOverlayOnMain()
+    CATransaction.commit()
+
+    if #unavailable(iOS 17.0) {
+      updateLegacyPreviewOrientation()
+    }
+    redrawOverlaySynchronously()
+    scheduleOverlayResync()
   }
 
   override func didMoveToWindow() {
@@ -297,8 +315,11 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      self?.updatePreviewOrientation()
-      self?.refreshOverlayOnMain()
+      guard let self else { return }
+      if #unavailable(iOS 17.0) {
+        self.updateLegacyPreviewOrientation()
+      }
+      self.scheduleOverlayResync()
     }
   }
 
@@ -382,8 +403,14 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       }
 
       DispatchQueue.main.async { [weak self] in
-        self?.updatePreviewOrientation()
-        self?.refreshOverlayOnMain()
+        guard let self else { return }
+        if #available(iOS 17.0, *) {
+          self.setupRotationCoordinator(for: device)
+        } else {
+          self.updateLegacyPreviewOrientation()
+        }
+        self.refreshOverlayOnMain()
+        self.scheduleOverlayResync()
       }
     }
   }
@@ -410,38 +437,85 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     }
   }
 
-  private func updatePreviewOrientation() {
-    guard let connection = previewLayer.connection else { return }
-    let interfaceOrientation = window?.windowScene?.interfaceOrientation
-    if #available(iOS 17.0, *) {
-      let angle: CGFloat
-      switch interfaceOrientation {
-      case .landscapeLeft:
-        angle = 180
-      case .landscapeRight:
-        angle = 0
-      case .portraitUpsideDown:
-        angle = 270
-      case .portrait:
-        angle = 90
-      default:
-        angle = 0
-      }
-      if connection.isVideoRotationAngleSupported(angle) {
-        connection.videoRotationAngle = angle
-      }
-    } else if connection.isVideoOrientationSupported {
-      switch interfaceOrientation {
-      case .landscapeLeft:
-        connection.videoOrientation = .landscapeLeft
-      case .landscapeRight:
-        connection.videoOrientation = .landscapeRight
-      case .portraitUpsideDown:
-        connection.videoOrientation = .portraitUpsideDown
-      default:
-        connection.videoOrientation = .portrait
+  @available(iOS 17.0, *)
+  private func setupRotationCoordinator(for device: AVCaptureDevice) {
+    previewRotationObservation?.invalidate()
+    previewRotationObservation = nil
+
+    let coordinator = AVCaptureDevice.RotationCoordinator(
+      device: device,
+      previewLayer: previewLayer
+    )
+    rotationCoordinatorStorage = coordinator
+    applyPreviewRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview)
+
+    previewRotationObservation = coordinator.observe(
+      \.videoRotationAngleForHorizonLevelPreview,
+      options: [.new]
+    ) { [weak self] _, change in
+      guard let angle = change.newValue else { return }
+      DispatchQueue.main.async { [weak self] in
+        self?.applyPreviewRotationAngle(angle)
       }
     }
+  }
+
+  @available(iOS 17.0, *)
+  private func applyPreviewRotationAngle(_ angle: CGFloat) {
+    if let connection = previewLayer.connection,
+      connection.isVideoRotationAngleSupported(angle),
+      connection.videoRotationAngle != angle
+    {
+      connection.videoRotationAngle = angle
+    }
+    redrawOverlaySynchronously()
+    scheduleOverlayResync()
+  }
+
+  private func updateLegacyPreviewOrientation() {
+    guard let connection = previewLayer.connection, connection.isVideoOrientationSupported else {
+      return
+    }
+    switch window?.windowScene?.interfaceOrientation {
+    case .landscapeLeft:
+      connection.videoOrientation = .landscapeLeft
+    case .landscapeRight:
+      connection.videoOrientation = .landscapeRight
+    case .portraitUpsideDown:
+      connection.videoOrientation = .portraitUpsideDown
+    default:
+      connection.videoOrientation = .portrait
+    }
+  }
+
+  private func redrawOverlaySynchronously() {
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    overlayLayer.frame = bounds
+    previewLayer.layoutIfNeeded()
+    overlayLayer.update(
+      previewLayer: previewLayer,
+      homography: cachedHomography,
+      markers: cachedMarkers,
+      visible: showOverlay
+    )
+    CATransaction.commit()
+  }
+
+  /// Re-syncs the overlay on the next runloop turn and after UIKit's rotation
+  /// animation completes so `previewLayer.layerPointConverted` reflects the
+  /// settled video rect and rotation angle.
+  private func scheduleOverlayResync() {
+    overlayResyncWorkItem?.cancel()
+    DispatchQueue.main.async { [weak self] in
+      self?.redrawOverlaySynchronously()
+    }
+    let settled = DispatchWorkItem { [weak self] in
+      self?.redrawOverlaySynchronously()
+    }
+    overlayResyncWorkItem = settled
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: settled)
   }
 
   private func refreshOverlayOnMain() {
@@ -451,12 +525,9 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       let markers = self.engine.markers
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
-        self.overlayLayer.update(
-          previewLayer: self.previewLayer,
-          homography: homography,
-          markers: markers,
-          visible: self.showOverlay
-        )
+        self.cachedHomography = homography
+        self.cachedMarkers = markers
+        self.redrawOverlaySynchronously()
       }
     }
   }
@@ -469,8 +540,15 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     from connection: AVCaptureConnection
   ) {
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    let prevW = currentResolutionW
+    let prevH = currentResolutionH
     currentResolutionW = CVPixelBufferGetWidth(pixelBuffer)
     currentResolutionH = CVPixelBufferGetHeight(pixelBuffer)
+    if prevW != currentResolutionW || prevH != currentResolutionH {
+      DispatchQueue.main.async { [weak self] in
+        self?.scheduleOverlayResync()
+      }
+    }
 
     let now = CACurrentMediaTime()
     if fpsWindowStart == 0 {
