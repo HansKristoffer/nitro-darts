@@ -14,6 +14,19 @@ internal enum DartBoardScorer {
     3, 19, 7, 16, 8, 11, 14, 9, 12, 5,
   ]
 
+  /// Smallest change of position that could alter the score, in millimetres.
+  static func wireDistance(x: Double, y: Double) -> Double {
+    let r = hypot(x, y)
+    let rings = [
+      innerBullRadiusMm, outerBullRadiusMm, innerTrebleRadiusMm,
+      outerTrebleRadiusMm, innerDoubleRadiusMm, outerDoubleRadiusMm,
+    ]
+    let radial = rings.map { abs($0 - r) }.min()!
+    guard r > outerBullRadiusMm && r <= outerDoubleRadiusMm else { return radial }
+    let offset = atan2(x, -y).remainder(dividingBy: .pi / 10)
+    return min(radial, r * sin(.pi / 20 - abs(offset)))
+  }
+
   static func score(
     id: Int,
     xMm: Double,

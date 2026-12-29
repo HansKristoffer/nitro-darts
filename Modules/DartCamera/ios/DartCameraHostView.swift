@@ -283,6 +283,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
         return
       }
 
+      let cameraChanged = self.currentDevice?.uniqueID != device.uniqueID
       self.session.beginConfiguration()
       if self.session.canSetSessionPreset(.hd1920x1080) {
         self.session.sessionPreset = .hd1920x1080
@@ -323,6 +324,12 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
         }
       }
 
+      if cameraChanged {
+        self.videoQueue.async { [weak self] in
+          self?.engine.resetCamera()
+          self?.refreshOverlayOnMain()
+        }
+      }
       self.session.commitConfiguration()
 
       let lockState = CameraDeviceDiscovery.applyControlLock(device: device, locked: shouldLock)
@@ -437,8 +444,10 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       fpsWindowStart = now
     }
 
-    guard let frame = DartFrameBuffer(pixelBuffer: pixelBuffer, targetWidth: 480) else { return }
+    guard let frame = DartFrameBuffer(pixelBuffer: pixelBuffer) else { return }
+    let wasCalibrated = engine.homography != nil
     let result = engine.processFrame(frame, timestamp: now)
+    if wasCalibrated && engine.homography == nil { refreshOverlayOnMain() }
 
     if let detected = result.detected {
       refreshOverlayOnMain()

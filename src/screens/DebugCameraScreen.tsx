@@ -13,6 +13,9 @@ import {
 import { ActionButton } from '~/components/ActionButton'
 import { CALIBRATION_WIRE_STEPS } from '~/darts/scoring'
 
+// The native heuristic combines shaft support and distance to a scoring wire.
+const needsReview = (hit: DartHitEvent) => hit.confidence < 0.7
+
 const DEFAULT_STATS: CameraDebugStats = {
   fps: 0,
   motionScore: 0,
@@ -91,13 +94,22 @@ export function DebugCameraScreen() {
     }
   }, [refreshCameras])
 
+  useEffect(() => {
+    if (stats.isCalibrated || !stats.activeCameraId) return
+    setVisitDarts([])
+    setLastTapTest(null)
+    setCalibrating(false)
+    setCalibrationDraft([])
+    setStatusMessage('Calibrate the board for this camera, then capture an empty board.')
+  }, [stats.activeCameraId, stats.isCalibrated])
+
   const handleDartDetected = useCallback((hit: DartHitEvent) => {
     setVisitDarts((prev) => {
       const next = prev.length >= 3 ? [hit] : [...prev, hit]
       return next
     })
     setStatusMessage(
-      `Detected ${hit.label} (${hit.score} pts) at (${hit.xMm.toFixed(1)}, ${hit.yMm.toFixed(1)}) mm`
+      `${needsReview(hit) ? 'Check the tip' : 'Detected'} · ${hit.label} (${hit.score} pts) at (${hit.xMm.toFixed(1)}, ${hit.yMm.toFixed(1)}) mm`
     )
   }, [])
 
@@ -120,6 +132,7 @@ export function DebugCameraScreen() {
         }
 
         const ok = cameraRef.current?.setCalibrationPoints(nextPoints) ?? false
+        if (ok) setVisitDarts([])
         setCalibrating(false)
         setCalibrationDraft([])
         setStatusMessage(
@@ -159,8 +172,10 @@ export function DebugCameraScreen() {
     try {
       const pts = await cameraRef.current.autoCalibrateBoard()
       if (pts.length === 4) {
+        setVisitDarts([])
+        setLastTapTest(null)
         setStatusMessage(
-          'Auto-calibration found the board! Verify the cyan grid or refine with Calibrate 4 Wires.'
+          'Tap the middle of single 20 to check orientation. If it reads S20 and the grid fits, capture the empty board. Otherwise use Calibrate 4 Wires.'
         )
       } else {
         setStatusMessage(
@@ -349,7 +364,9 @@ export function DebugCameraScreen() {
                         : 'bg-surface border-border'
                     )}
                   >
-                    <Text className="text-muted text-xs">Dart {slot + 1}</Text>
+                    <Text className={cn('text-xs', dart && needsReview(dart) ? 'text-warning' : 'text-muted')}>
+                      {dart && needsReview(dart) ? 'Check tip' : `Dart ${slot + 1}`}
+                    </Text>
                     <Text className="text-foreground text-lg font-bold font-mono">
                       {dart ? dart.label : '—'}
                     </Text>
@@ -546,7 +563,7 @@ export function DebugCameraScreen() {
                   return (
                     <Text className="text-foreground text-xs font-mono">
                       {last.label} ({last.score}) · ({last.xMm.toFixed(1)}, {last.yMm.toFixed(1)}) mm
-                      · r={last.rMm.toFixed(1)} · conf {(last.confidence * 100).toFixed(0)}% ·{' '}
+                      · r={last.rMm.toFixed(1)} · {needsReview(last) ? 'Check tip' : 'Clear'} ·{' '}
                       {Math.round(last.diffPixels)}px
                     </Text>
                   )

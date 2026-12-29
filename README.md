@@ -12,7 +12,7 @@ This first version is a **camera & scoring debug workbench** so we can verify re
 - **Local native module `Modules/DartCamera`**:
   - Native `AVCaptureSession` with automatic **iPadOS 17+ USB-C UVC external camera discovery** (`AVCaptureDevice.DeviceType.external`) and hotplug switching
   - Native `CAShapeLayer` wire-grid + dart-tip overlay rendered directly over `AVCaptureVideoPreviewLayer`
-  - Pure-Swift projective homography (`DartHomography`), motion/settle state machine, empty-board reference averaging, sequential per-dart frame differencing, PCA shaft-axis fitting + dark steel tip continuation, and official WDF / Winmau Blade 6 board scoring (`DartBoardScorer`)
+  - Swift perspective calibration using double and treble colours, local motion detection, eight-frame empty-board averaging, exposure compensation and full-resolution tip detection. The detector fits a line through narrow sections of the shaft and follows the steel point toward the board.
 
 ## Running on an iPad
 
@@ -27,10 +27,12 @@ This first version is a **camera & scoring debug workbench** so we can verify re
 ## Quick Debug Flow at the Board
 
 1. **Mount the webcam** on the top half-ring (ideally slightly off 12:00, around 11:30 or 12:30) and make sure it does not shake when darts land.
-2. **Calibrate the board:** tap **Calibrate 4 Wires** and tap the 4 outer-double wire intersections on the live video (`5|20`, `13|6`, `17|3`, `8|11`), or try **Auto Rings**. Verify that the cyan wire grid sits cleanly on the metal spider.
+2. **Calibrate the board:** tap **Calibrate 4 Wires** and tap the 4 outer-double wire intersections on the live video (`5|20`, `13|6`, `17|3`, `8|11`), or try **Auto Rings**. Check the cyan grid against the wires. Auto Rings assumes an upright board. The colours repeat every two sectors, so always tap single 20 to check that it reads S20. Use manual calibration if it doesn't. The four taps also guide a fit to the visible colour regions.
 3. **Probe calibration:** tap anywhere on the calibrated board preview — the **Last Tap Probe** readout shows the exact projected board coordinates and score.
 4. **Arm the detector:** clear the board, keep **Focus/Exp Lock: ON**, and tap **Capture Empty Board**.
-5. **Throw or test manually:** throw darts (auto-detect triggers once motion settles and resets when darts are pulled), or stick a dart in by hand and tap **Detect Now**. Tune **Diff -/+** and **Mot -/+** live if needed.
+5. **Throw or test manually:** throw darts (auto-detect triggers once motion settles and resets when darts are pulled), or stick a dart in by hand and tap **Detect Now**. Wait for each score before throwing the next dart. **Check tip** flags a weak fit or a point near a wire. Compare the red marker with the point of entry. Tune **Diff -/+** and **Mot -/+** live if needed.
+
+Recalibrate and capture a new empty board after moving the mount or changing cameras. The detector expects one new dart per settled image. A hidden point, a moving mount or several simultaneous changes can cause a missed or wrong score.
 
 ## Verification
 
@@ -38,3 +40,25 @@ This first version is a **camera & scoring debug workbench** so we can verify re
 bun run typecheck
 bun test
 ```
+
+### Replaying the camera algorithm
+
+With Swift 6.2 or newer, run the following from the repository root.
+
+```sh
+tests/vision/run.sh --baseline   # needs commit 34ed09a in local Git history
+tests/vision/run.sh              # same throws through Detect Now
+tests/vision/run.sh --automatic  # include the motion and settling trigger
+```
+
+The replay compiles the app's Swift vision and scoring code with stand-ins for two Nitro data types. The baseline uses the original engine and its 480-pixel sampling rule. Both runs receive the same synthetic 1280×720 scenes and known calibration. A correct result requires the exact sector and multiplier, bull type or miss. Undetected throws count as errors.
+
+| Simulated throws, Detect Now | Original | Updated |
+| --- | ---: | ---: |
+| 160 across all sectors | 125 correct | 160 correct |
+| 84 with blur, exposure shifts, noise and close calls | 25 correct | 83 correct |
+| Median tip error on detected throws in the first set | 1.35 mm | 0.26 mm |
+
+The updated automatic trigger also scored 243 of 244. The replay uses one simulated camera geometry and repeated settled frames. These are development fixtures used during tuning. They cannot establish accuracy or frame rate on an iPad. Separate checks cover calibration with offset taps, a sequential visit, duplicate suppression, clearing the board, camera reset and non-dart changes.
+
+For a real-world check, record the expected bed for each throw before looking at the app. Count missing detections and wrong beds as errors and log extra detections separately. Include the bottom doubles, black singles, closely grouped darts and throws next to wires. Compare builds against the same recorded throws when measuring improvement.

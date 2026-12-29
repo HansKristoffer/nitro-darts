@@ -20,7 +20,19 @@ internal struct DartHomography: Sendable {
   let anchorPoints: [CalibrationPoint]
 
   init?(calibrationPoints: [CalibrationPoint]) {
-    guard calibrationPoints.count == 4 else { return nil }
+    guard calibrationPoints.count == 4,
+      calibrationPoints.allSatisfy({
+        (0...1).contains($0.normX) && (0...1).contains($0.normY)
+      })
+    else { return nil }
+    // A convex, clockwise quadrilateral is required for unmirrored capture.
+    for i in 0..<4 {
+      let a = calibrationPoints[i]
+      let b = calibrationPoints[(i + 1) % 4]
+      let c = calibrationPoints[(i + 2) % 4]
+      let cross = (b.normX - a.normX) * (c.normY - b.normY) - (b.normY - a.normY) * (c.normX - b.normX)
+      guard cross > 0.002 else { return nil }
+    }
     let src = calibrationPoints.map { ($0.normX, $0.normY) }
     let dst = Self.canonicalWirePointsMm
     guard
@@ -29,6 +41,8 @@ internal struct DartHomography: Sendable {
     else {
       return nil
     }
+    // Reject a projective horizon inside the area used for detection.
+    guard abs(inverse[8]) > 215 * hypot(inverse[6], inverse[7]) else { return nil }
     self.normToMm = forward
     self.mmToNorm = inverse
     self.anchorPoints = calibrationPoints
@@ -70,17 +84,41 @@ internal struct DartHomography: Sendable {
     return (dx / len, dy / len)
   }
 
+  static func fit(image: [(Double, Double)], board: [(Double, Double)]) -> DartHomography? {
+    guard let m = solveHomography(from: board, to: image) else { return nil }
+    let anchors = canonicalWirePointsMm.compactMap { x, y -> CalibrationPoint? in
+      let z = m[6] * x + m[7] * y + 1
+      guard abs(z) > 1e-9 else { return nil }
+      return CalibrationPoint(
+        normX: (m[0] * x + m[1] * y + m[2]) / z, normY: (m[3] * x + m[4] * y + m[5]) / z)
+    }
+    return DartHomography(calibrationPoints: anchors)
+  }
+
   private static func solveHomography(
     from src: [(Double, Double)],
     to dst: [(Double, Double)]
   ) -> [Double]? {
     var a = Array(repeating: Array(repeating: 0.0, count: 9), count: 8)
-    for i in 0..<4 {
+    guard src.count == dst.count, src.count >= 4 else { return nil }
+    for i in src.indices {
       let (x, y) = src[i]
       let (u, v) = dst[i]
-      let r1 = i * 2
-      a[r1] = [x, y, 1, 0, 0, 0, -u * x, -u * y, u]
-      a[r1 + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y, v]
+      let rows = [
+        [x, y, 1, 0, 0, 0, -u * x, -u * y, u],
+        [0, 0, 0, x, y, 1, -v * x, -v * y, v],
+      ]
+      if src.count == 4 {
+        a[i * 2] = rows[0]
+        a[i * 2 + 1] = rows[1]
+      } else {
+        // Least squares over all matching double and treble beds.
+        for row in rows {
+          for j in 0..<8 {
+            for k in 0..<9 { a[j][k] += row[j] * row[k] }
+          }
+        }
+      }
     }
 
     // Gaussian elimination with partial pivoting on 8x9 augmented matrix
@@ -120,9 +158,15 @@ internal struct DartHomography: Sendable {
   }
 
   private static func invert3x3(_ m: [Double]) -> [Double]? {
-    let a = m[0], b = m[1], c = m[2]
-    let d = m[3], e = m[4], f = m[5]
-    let g = m[6], h = m[7], i = m[8]
+    let a = m[0]
+    let b = m[1]
+    let c = m[2]
+    let d = m[3]
+    let e = m[4]
+    let f = m[5]
+    let g = m[6]
+    let h = m[7]
+    let i = m[8]
 
     let c00 = e * i - f * h
     let c01 = -(d * i - f * g)

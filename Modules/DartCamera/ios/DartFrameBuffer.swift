@@ -1,5 +1,8 @@
-internal import CoreVideo
 internal import Foundation
+
+#if canImport(CoreVideo)
+  internal import CoreVideo
+#endif
 
 internal struct DartFrameBuffer: Sendable {
   let width: Int
@@ -9,57 +12,66 @@ internal struct DartFrameBuffer: Sendable {
   /// Precomputed luma bytes (width * height)
   let luma: [UInt8]
 
-  init?(pixelBuffer: CVPixelBuffer, targetWidth: Int = 480) {
-    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+  #if canImport(CoreVideo)
+    init?(pixelBuffer: CVPixelBuffer) {
+      CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
-    guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
-    let srcWidth = CVPixelBufferGetWidth(pixelBuffer)
-    let srcHeight = CVPixelBufferGetHeight(pixelBuffer)
-    let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-    guard srcWidth > 16, srcHeight > 16 else { return nil }
+      guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+      let srcWidth = CVPixelBufferGetWidth(pixelBuffer)
+      let srcHeight = CVPixelBufferGetHeight(pixelBuffer)
+      let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+      guard srcWidth > 16, srcHeight > 16 else { return nil }
 
-    let outW = min(targetWidth, srcWidth)
-    let outH = max(16, Int(round(Double(srcHeight) * Double(outW) / Double(srcWidth))))
-    let count = outW * outH
-
-    var rgbBytes = [UInt8](repeating: 0, count: count * 3)
-    var lumaBytes = [UInt8](repeating: 0, count: count)
-
-    let ptr = base.assumingMemoryBound(to: UInt8.self)
-    let scaleX = Double(srcWidth) / Double(outW)
-    let scaleY = Double(srcHeight) / Double(outH)
-
-    for y in 0..<outH {
-      let sy = min(srcHeight - 1, Int(Double(y) * scaleY))
-      let rowOffset = sy * bytesPerRow
-      let dstRow = y * outW
-      for x in 0..<outW {
-        let sx = min(srcWidth - 1, Int(Double(x) * scaleX))
-        let p = rowOffset + sx * 4
-        let b = ptr[p]
-        let g = ptr[p + 1]
-        let r = ptr[p + 2]
-
-        let idx = dstRow + x
-        let rgbIdx = idx * 3
-        rgbBytes[rgbIdx] = r
-        rgbBytes[rgbIdx + 1] = g
-        rgbBytes[rgbIdx + 2] = b
-        lumaBytes[idx] = UInt8((Int(r) * 77 + Int(g) * 150 + Int(b) * 29) >> 8)
+      let count = srcWidth * srcHeight
+      var rgbBytes = [UInt8](repeating: 0, count: count * 3)
+      var lumaBytes = [UInt8](repeating: 0, count: count)
+      let ptr = base.assumingMemoryBound(to: UInt8.self)
+      for y in 0..<srcHeight {
+        let rowOffset = y * bytesPerRow
+        for x in 0..<srcWidth {
+          let p = rowOffset + x * 4
+          let b = Int(ptr[p])
+          let g = Int(ptr[p + 1])
+          let r = Int(ptr[p + 2])
+          let i = y * srcWidth + x
+          rgbBytes[i * 3] = UInt8(r)
+          rgbBytes[i * 3 + 1] = UInt8(g)
+          rgbBytes[i * 3 + 2] = UInt8(b)
+          lumaBytes[i] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+        }
       }
+      self.init(width: srcWidth, height: srcHeight, rgb: rgbBytes, luma: lumaBytes)
     }
-
-    self.width = outW
-    self.height = outH
-    self.rgb = rgbBytes
-    self.luma = lumaBytes
-  }
+  #endif
 
   init(width: Int, height: Int, rgb: [UInt8], luma: [UInt8]) {
     self.width = width
     self.height = height
     self.rgb = rgb
     self.luma = luma
+  }
+
+  /// A median over sparse samples resists local changes from the dart itself.
+  func brightnessShift(from other: DartFrameBuffer) -> Int {
+    var histogram = [Int](repeating: 0, count: 511)
+    var samples = 0
+    for i in stride(from: 0, to: luma.count, by: 251) {
+      histogram[Int(luma[i]) - Int(other.luma[i]) + 255] += 1
+      samples += 1
+    }
+    var cumulative = 0
+    for (i, count) in histogram.enumerated() {
+      cumulative += count
+      if cumulative > samples / 2 { return i - 255 }
+    }
+    return 0
+  }
+
+  func changed(at i: Int, from other: DartFrameBuffer, shift: Int, threshold: Int) -> Bool {
+    let p = i * 3
+    return abs(Int(rgb[p]) - Int(other.rgb[p]) - shift) >= threshold
+      || abs(Int(rgb[p + 1]) - Int(other.rgb[p + 1]) - shift) >= threshold
+      || abs(Int(rgb[p + 2]) - Int(other.rgb[p + 2]) - shift) >= threshold
   }
 }
