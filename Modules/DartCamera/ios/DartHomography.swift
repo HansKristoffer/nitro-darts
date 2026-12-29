@@ -87,7 +87,7 @@ internal struct DartHomography: Sendable {
   static func fit(image: [(Double, Double)], board: [(Double, Double)]) -> DartHomography? {
     guard let m = solveHomography(from: board, to: image) else { return nil }
     let anchors = canonicalWirePointsMm.compactMap { x, y -> CalibrationPoint? in
-      let z = m[6] * x + m[7] * y + 1
+      let z = m[6] * x + m[7] * y + m[8]
       guard abs(z) > 1e-9 else { return nil }
       return CalibrationPoint(
         normX: (m[0] * x + m[1] * y + m[2]) / z, normY: (m[3] * x + m[4] * y + m[5]) / z)
@@ -95,15 +95,58 @@ internal struct DartHomography: Sendable {
     return DartHomography(calibrationPoints: anchors)
   }
 
+  /// Hartley isotropic point normalization: zero mean, average radius sqrt(2).
+  private static func normalize(_ pts: [(Double, Double)]) -> (pts: [(Double, Double)], T: [Double], Tinv: [Double])? {
+    let n = Double(pts.count)
+    guard n >= 4 else { return nil }
+    var mx = 0.0
+    var my = 0.0
+    for (x, y) in pts {
+      mx += x
+      my += y
+    }
+    mx /= n
+    my /= n
+    var meanDist = 0.0
+    for (x, y) in pts {
+      meanDist += hypot(x - mx, y - my)
+    }
+    meanDist /= n
+    guard meanDist > 1e-12 else { return nil }
+    let s = sqrt(2.0) / meanDist
+    let invS = 1.0 / s
+    let normalized = pts.map { (($0.0 - mx) * s, ($0.1 - my) * s) }
+    let T = [s, 0, -s * mx, 0, s, -s * my, 0, 0, 1]
+    let Tinv = [invS, 0, mx, 0, invS, my, 0, 0, 1]
+    return (normalized, T, Tinv)
+  }
+
+  private static func mul3x3(_ a: [Double], _ b: [Double]) -> [Double] {
+    var out = [Double](repeating: 0, count: 9)
+    for r in 0..<3 {
+      for c in 0..<3 {
+        out[r * 3 + c] =
+          a[r * 3] * b[c]
+          + a[r * 3 + 1] * b[3 + c]
+          + a[r * 3 + 2] * b[6 + c]
+      }
+    }
+    return out
+  }
+
   private static func solveHomography(
     from src: [(Double, Double)],
     to dst: [(Double, Double)]
   ) -> [Double]? {
+    guard src.count == dst.count, src.count >= 4,
+      let nSrc = normalize(src),
+      let nDst = normalize(dst)
+    else { return nil }
+
     var a = Array(repeating: Array(repeating: 0.0, count: 9), count: 8)
-    guard src.count == dst.count, src.count >= 4 else { return nil }
-    for i in src.indices {
-      let (x, y) = src[i]
-      let (u, v) = dst[i]
+    for i in nSrc.pts.indices {
+      let (x, y) = nSrc.pts[i]
+      let (u, v) = nDst.pts[i]
       let rows = [
         [x, y, 1, 0, 0, 0, -u * x, -u * y, u],
         [0, 0, 0, x, y, 1, -v * x, -v * y, v],
@@ -112,7 +155,7 @@ internal struct DartHomography: Sendable {
         a[i * 2] = rows[0]
         a[i * 2 + 1] = rows[1]
       } else {
-        // Least squares over all matching double and treble beds.
+        // Well-conditioned least squares over all matching double and treble beds.
         for row in rows {
           for j in 0..<8 {
             for k in 0..<9 { a[j][k] += row[j] * row[k] }
@@ -150,11 +193,15 @@ internal struct DartHomography: Sendable {
       }
     }
 
-    return [
+    let hNorm = [
       a[0][8], a[1][8], a[2][8],
       a[3][8], a[4][8], a[5][8],
       a[6][8], a[7][8], 1.0,
     ]
+    let h = mul3x3(mul3x3(nDst.Tinv, hNorm), nSrc.T)
+    guard abs(h[8]) > 1e-12 else { return nil }
+    let invH8 = 1.0 / h[8]
+    return h.map { $0 * invH8 }
   }
 
   private static func invert3x3(_ m: [Double]) -> [Double]? {

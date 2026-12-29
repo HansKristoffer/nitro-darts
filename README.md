@@ -36,7 +36,11 @@ A lasting change triggers one full-resolution frame to locate the steel point or
 2. **Calibrate the board:** tap **Calibrate 4 Wires** and tap the 4 outer-double wire intersections on the live video (`5|20`, `13|6`, `17|3`, `8|11`), or try **Auto Rings**. Check the cyan grid against the wires. Auto Rings assumes an upright board. The colours repeat every two sectors, so always tap single 20 to check that it reads S20. Use manual calibration if it doesn't. The four taps also guide a fit to the visible colour regions.
 3. **Probe calibration:** tap anywhere on the calibrated board preview — the **Last Tap Probe** readout shows the exact projected board coordinates and score.
 4. **Arm the detector:** clear the board, keep **Focus/Exp Lock: ON**, and tap **Capture Empty Board**.
-5. **Throw or test manually:** throw darts (auto-detect triggers once motion settles and resets when darts are pulled), or stick a dart in by hand and tap **Detect Now**. Wait for each score before throwing the next dart. **Check tip** flags a weak fit or a point near a wire. Compare the red marker with the point of entry. Tune **Diff -/+** and **Mot -/+** live if needed.
+5. **Throw 3 darts per turn & correct any misread:**
+   - The system tracks **Dart 1 → Dart 2 → Dart 3**, showing each dart's score and the visit total. After Dart 3 lands, the detector enters `pull_darts` and waits for you to pull all 3 darts out before resetting for the next turn.
+   - **Tap any dart slot (Dart 1 / 2 / 3)** to fix a wrong score with the inline multiplier + number pad.
+   - **Save 3-Dart Photo to Photos:** saves the settled 3-dart frame to the iPad Photos library with the top `width×height` pixels **100% untouched** (for vision replay/tuning), a compact detected-vs-corrected caption strip appended *below* the image, and full JSON metadata (calibration anchors, tips, detected & corrected labels) in EXIF `UserComment`. With **Auto-Save Fixes: ON**, any corrected turn saves automatically once all 3 darts are thrown (or before pulling).
+   - **Check tip** flags a weak fit or a point near a wire. Tune **Diff -/+** and **Mot -/+** live if needed.
 
 Recalibrate and capture a new empty board after moving the mount or changing cameras. The detector expects one new dart per settled image. A hidden point, a moving mount or several simultaneous changes can cause a missed or wrong score.
 
@@ -59,11 +63,13 @@ tests/vision/run.sh --automatic  # include the motion and settling trigger
 
 The replay compiles the app's Swift vision and scoring code with stand-ins for two Nitro data types. The baseline uses the original engine and its 480-pixel sampling rule. Both runs receive the same synthetic 1280×720 scenes and known calibration. A correct result requires the exact sector and multiplier, bull type or miss. Undetected throws count as errors.
 
-| Simulated throws, Detect Now | Original | Updated |
-| --- | ---: | ---: |
-| 160 across all sectors | 125 correct | 160 correct |
-| 84 with blur, exposure shifts, noise and close calls | 25 correct | 83 correct |
-| Median tip error on detected throws in the first set | 1.35 mm | 0.26 mm |
+| Simulated throws, Detect Now / Automatic | Original | 13ea847 | Latest |
+| --- | ---: | ---: | ---: |
+| 160 across all sectors | 125 correct | 160 correct | **160/160** |
+| 84 with blur, exposure shifts, noise and close calls | 25 correct | 83 correct | **84/84** |
+| 200 hard cases (chrome/grey points, green rings, cast shadows, near-wire, grouped 2nd dart) | — | 196/200 | **200/200** |
+| 1080p settled dart → score latency (Linux Swift 6.2, 6-pair median) | — | 23.5 ms | **3.4 ms (6.9× faster)** |
+| 1080p board cleared latency (6-pair median) | — | 13.1 ms | **1.9 ms (6.8× faster)** |
 
 The updated automatic trigger also scored 243 of 244. The replay uses one simulated camera geometry and repeated settled frames. These are development fixtures used during tuning. They cannot establish accuracy or frame rate on an iPad. Separate checks cover calibration with offset taps, a sequential visit, duplicate suppression, clearing the board, camera reset and non-dart changes.
 

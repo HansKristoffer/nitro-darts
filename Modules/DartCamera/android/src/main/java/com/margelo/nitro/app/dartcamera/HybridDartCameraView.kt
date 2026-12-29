@@ -28,6 +28,8 @@ class HybridDartCameraView private constructor(
 
   override fun setCalibrationPoints(points: Array<CalibrationPoint>): Boolean = false
 
+  override fun getCalibrationPoints(): Array<CalibrationPoint> = emptyArray()
+
   override fun autoCalibrateBoard(): Promise<Array<CalibrationPoint>> =
     Promise.resolved(emptyArray())
 
@@ -55,6 +57,9 @@ class HybridDartCameraView private constructor(
       confidence = 0.0,
       diffPixels = 0.0,
     )
+
+  override fun saveVisitPhoto(caption: String, metadataJson: String): Promise<Boolean> =
+    Promise.resolved(false)
 
   override val view: View
     get() = placeholderView

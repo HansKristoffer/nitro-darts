@@ -13,54 +13,111 @@ internal struct DartRingCalibration {
   private let width, height: Double
 
   init(_ frame: DartFrameBuffer) {
-    // Subsample for colour regions only. Tip detection uses every pixel.
-    let step = max(1, frame.width / 900)
+    let step = max(1, frame.width / 540)
     let w = frame.width / step
     let h = frame.height / step
     width = Double(frame.width) / Double(step)
     height = Double(frame.height) / Double(step)
     var mask = [UInt8](repeating: 0, count: w * h)
-    for y in 1..<(h - 1) {
-      for x in 1..<(w - 1) {
-        let i = (y * frame.width + x) * step * 3
-        let r = Int(frame.rgb[i])
-        let g = Int(frame.rgb[i + 1])
-        let b = Int(frame.rgb[i + 2])
-        if r > 70 && r - g > 32 && r - b > 25 { mask[y * w + x] = 1 }
-        if g > 52 && g - r > 18 && g - b > 8 { mask[y * w + x] = 2 }
-      }
-    }
-
-    var found = [Blob]()
-    var queue = [Int]()
-    // Leave the border zero so every queued pixel has four neighbours.
-    let offsets = [-w, -1, 1, w]
-    for i in mask.indices where mask[i] != 0 {
-      let colour = mask[i]
-      queue.removeAll(keepingCapacity: true)
-      queue.append(i)
-      mask[i] = 0
-      var head = 0
-      var sx = 0
-      var sy = 0
-      while head < queue.count {
-        let p = queue[head]
-        head += 1
-        sx += p % w
-        sy += p / w
-        for offset in offsets where mask[p + offset] == colour {
-          mask[p + offset] = 0
-          queue.append(p + offset)
+    frame.rgb.withUnsafeBufferPointer { rgbPtr in
+      mask.withUnsafeMutableBufferPointer { mPtr in
+        guard let rb = rgbPtr.baseAddress, let mb = mPtr.baseAddress else { return }
+        let fw = frame.width
+        for y in 1..<(h - 1) {
+          let srcRow = y * step * fw
+          let dstRow = y * w
+          for x in 1..<(w - 1) {
+            let i = (srcRow + x * step) * 3
+            let r = Int(rb[i])
+            let g = Int(rb[i + 1])
+            let b = Int(rb[i + 2])
+            if r > 70 && r - g > 32 && r - b > 25 {
+              mb[dstRow + x] = 1
+            } else if g > 52 && g - r > 18 && g - b > 8 {
+              mb[dstRow + x] = 2
+            }
+          }
         }
       }
-      guard head >= max(6, w * h / 30000), head < w * h / 80 else { continue }
-      let halfPixel = 0.5 / Double(step)
-      found.append(
-        Blob(
-          x: Double(sx) / Double(head) + halfPixel,
-          y: Double(sy) / Double(head) + halfPixel, red: colour == 1, area: head))
     }
-    blobs = Array(found.sorted { $0.area > $1.area }.prefix(100))
+    blobs = Self.extractBlobs(mask: &mask, w: w, h: h, step: step)
+  }
+
+  /// Sample directly from a raw BGRA camera buffer without allocating a full RGB frame.
+  init(bgra: UnsafePointer<UInt8>, width frameWidth: Int, height frameHeight: Int, bytesPerRow: Int) {
+    let step = max(1, frameWidth / 540)
+    let w = frameWidth / step
+    let h = frameHeight / step
+    width = Double(frameWidth) / Double(step)
+    height = Double(frameHeight) / Double(step)
+    var mask = [UInt8](repeating: 0, count: w * h)
+    mask.withUnsafeMutableBufferPointer { mPtr in
+      guard let mb = mPtr.baseAddress else { return }
+      for y in 1..<(h - 1) {
+        let srcRow = y * step * bytesPerRow
+        let dstRow = y * w
+        for x in 1..<(w - 1) {
+          let p = srcRow + ((x * step) << 2)
+          let b = Int(bgra[p])
+          let g = Int(bgra[p + 1])
+          let r = Int(bgra[p + 2])
+          if r > 70 && r - g > 32 && r - b > 25 {
+            mb[dstRow + x] = 1
+          } else if g > 52 && g - r > 18 && g - b > 8 {
+            mb[dstRow + x] = 2
+          }
+        }
+      }
+    }
+    blobs = Self.extractBlobs(mask: &mask, w: w, h: h, step: step)
+  }
+
+  private static func extractBlobs(mask: inout [UInt8], w: Int, h: Int, step: Int) -> [Blob] {
+    var found = [Blob]()
+    var queue = [Int]()
+    queue.reserveCapacity(1024)
+    let minArea = max(6, w * h / 30000)
+    let maxArea = w * h / 80
+    let halfPixel = 0.5 / Double(step)
+    let total = w * h
+
+    mask.withUnsafeMutableBufferPointer { mPtr in
+      guard let mb = mPtr.baseAddress else { return }
+      for i in 0..<total {
+        let colour = mb[i]
+        if colour == 0 { continue }
+        queue.removeAll(keepingCapacity: true)
+        queue.append(i)
+        mb[i] = 0
+        var head = 0
+        var sx = 0
+        var sy = 0
+        while head < queue.count {
+          let p = queue[head]
+          head += 1
+          let py = p / w
+          sx += p - py * w
+          sy += py
+          let n1 = p - w
+          if mb[n1] == colour { mb[n1] = 0; queue.append(n1) }
+          let n2 = p - 1
+          if mb[n2] == colour { mb[n2] = 0; queue.append(n2) }
+          let n3 = p + 1
+          if mb[n3] == colour { mb[n3] = 0; queue.append(n3) }
+          let n4 = p + w
+          if mb[n4] == colour { mb[n4] = 0; queue.append(n4) }
+        }
+        if head >= minArea && head < maxArea {
+          found.append(
+            Blob(
+              x: Double(sx) / Double(head) + halfPixel,
+              y: Double(sy) / Double(head) + halfPixel,
+              red: colour == 1,
+              area: head))
+        }
+      }
+    }
+    return Array(found.sorted { $0.area > $1.area }.prefix(100))
   }
 
   private static func centre(_ id: Int) -> (Double, Double) {
@@ -109,7 +166,6 @@ internal struct DartRingCalibration {
   }
 
   func automatic() -> DartHomography? {
-    // Locate the red bull surrounded by a concentric, larger green region.
     let greens = blobs.filter { !$0.red }
     var best: DartHomography?
     var bestCount = 0
@@ -119,7 +175,6 @@ internal struct DartRingCalibration {
         $0.area > 2 * bull.area && $0.area < 10 * bull.area && hypot($0.x - bull.x, $0.y - bull.y) < 3
       })
     {
-      // Each double has a same-colour treble on its ray through the bull.
       let doubles = blobs.filter { outer in
         let x = outer.x - bull.x
         let y = outer.y - bull.y

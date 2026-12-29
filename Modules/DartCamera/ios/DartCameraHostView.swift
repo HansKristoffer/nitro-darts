@@ -158,6 +158,14 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     return ok
   }
 
+  func getCalibrationPoints() -> [CalibrationPoint] {
+    var pts: [CalibrationPoint] = []
+    videoQueue.sync {
+      pts = engine.homography?.anchorPoints ?? []
+    }
+    return pts
+  }
+
   func autoCalibrateBoard(completion: @escaping ([CalibrationPoint]) -> Void) {
     videoQueue.async { [weak self] in
       guard let self else {
@@ -223,6 +231,27 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     return hit ?? DartBoardScorer.score(
       id: 0, xMm: 0, yMm: 0, normX: normX, normY: normY, confidence: 0, diffPixels: 0
     )
+  }
+
+  func saveVisitPhoto(
+    caption: String,
+    metadataJson: String,
+    completion: @escaping (Bool) -> Void
+  ) {
+    videoQueue.async { [weak self] in
+      guard let self, let snapshot = self.engine.snapshotForPhotoExport() else {
+        completion(false)
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        DartPhotoExporter.saveVisitPhoto(
+          frame: snapshot,
+          caption: caption,
+          metadataJson: metadataJson,
+          completion: completion
+        )
+      }
+    }
   }
 
   // MARK: - Tap handling

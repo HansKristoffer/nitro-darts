@@ -62,6 +62,10 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
     return view.setCalibrationPoints(points)
   }
 
+  func getCalibrationPoints() throws -> [CalibrationPoint] {
+    return view.getCalibrationPoints()
+  }
+
   func autoCalibrateBoard() throws -> any Promise<[CalibrationPoint]> {
     let hostView = view
     return .async {
@@ -105,5 +109,16 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
 
   func scoreNormalizedPoint(normX: Double, normY: Double) throws -> DartHitEvent {
     return view.scoreNormalizedPoint(normX: normX, normY: normY)
+  }
+
+  func saveVisitPhoto(caption: String, metadataJson: String) throws -> any Promise<Bool> {
+    let hostView = view
+    return .async {
+      await withCheckedContinuation { continuation in
+        hostView.saveVisitPhoto(caption: caption, metadataJson: metadataJson) { saved in
+          continuation.resume(returning: saved)
+        }
+      }
+    }
   }
 }

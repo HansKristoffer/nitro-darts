@@ -21,12 +21,14 @@ export declare class DartCameraView extends View {
   diffThreshold: number
 
   setCalibrationPoints(points: CalibrationPoint[]): boolean
+  getCalibrationPoints(): CalibrationPoint[]
   autoCalibrateBoard(): Promise<CalibrationPoint[]>
   clearCalibration(): void
   captureReference(): Promise<boolean>
   detectNow(): Promise<boolean>
   resetVisit(): void
   scoreNormalizedPoint(normX: number, normY: number): DartHitEvent
+  saveVisitPhoto(caption: string, metadataJson: string): Promise<boolean>
 
   onDartDetected?: (hit: DartHitEvent) => void
   onBoardCleared?: () => void

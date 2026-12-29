@@ -229,8 +229,15 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
       "Expected \(label), got \(String(describing: result.detected?.hit.label))")
     precondition(live.detectNow() == nil, "Duplicate dart")
   }
-  precondition(live.markers.count == 3)
-  precondition(settle(ref).boardCleared && live.markers.isEmpty)
+  precondition(live.markers.count == 3 && live.detectorState == "pull_darts")
+  // A 4th dart must not be scored while 3 darts are already registered.
+  var fourthVisit = visit
+  drawDart(&fourthVisit, tip: project(103.0, 0.0), slope: 0.25, length: 170)
+  precondition(settle(frame(fourthVisit)).detected == nil && live.markers.count == 3)
+  precondition(live.detectNow() == nil, "4th dart scored before pull")
+  precondition(settle(ref).boardCleared && live.markers.isEmpty && live.detectorState == "armed")
+  // The settled 3-dart snapshot stays available for Photos export even right after pulling darts.
+  precondition(live.snapshotForPhotoExport() != nil)
   let bright = frame(empty.map { UInt8(clamping: Int($0) + 31) })
   precondition(settle(bright).detected == nil && live.detectNow() == nil)
   var obstruction = empty

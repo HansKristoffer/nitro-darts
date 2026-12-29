@@ -17,6 +17,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>NitroDarts uses the connected USB-C webcam or iPad camera to watch the dartboard and detect dart scores.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>NitroDarts saves 3-dart board photos when you correct a score so we can use them to improve detection accuracy.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find NitroUI dev servers on your network.</string>
 	<key>UIApplicationSceneManifest</key>

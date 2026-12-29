@@ -11,7 +11,18 @@ import {
   type DartHitEvent,
 } from 'app-dartcamera'
 import { ActionButton } from '~/components/ActionButton'
+import { DartScoreEditor } from '~/components/DartScoreEditor'
 import { CALIBRATION_WIRE_STEPS } from '~/darts/scoring'
+import {
+  addDartToVisit,
+  adjustDartInVisit,
+  buildVisitPhotoPayload,
+  DARTS_PER_VISIT,
+  hasCorrectedDart,
+  type ScoreMultiplier,
+  type VisitDart,
+  visitTotalScore,
+} from '~/darts/visit'
 
 // The native heuristic combines shaft support and distance to a scoring wire.
 const needsReview = (hit: DartHitEvent) => hit.confidence < 0.7
@@ -47,14 +58,27 @@ export function DebugCameraScreen() {
   const [showOverlay, setShowOverlay] = useState<boolean>(true)
   const [autoDetectEnabled, setAutoDetectEnabled] = useState<boolean>(true)
   const [lockControls, setLockControls] = useState<boolean>(true)
+  const [autoSaveFixes, setAutoSaveFixes] = useState<boolean>(true)
   const [diffThreshold, setDiffThreshold] = useState<number>(28)
   const [motionThreshold, setMotionThreshold] = useState<number>(0.015)
 
   const [calibrating, setCalibrating] = useState<boolean>(false)
   const [calibrationDraft, setCalibrationDraft] = useState<CalibrationPoint[]>([])
 
-  const [visitDarts, setVisitDarts] = useState<DartHitEvent[]>([])
+  const [visitDarts, setVisitDarts] = useState<VisitDart[]>([])
+  const [lastCompletedVisit, setLastCompletedVisit] = useState<VisitDart[]>([])
+  const [editingSlotIndex, setEditingSlotIndex] = useState<number | null>(null)
+  const [savingPhoto, setSavingPhoto] = useState<boolean>(false)
+  const [savedPhotoCount, setSavedPhotoCount] = useState<number>(0)
+  const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null)
   const [lastTapTest, setLastTapTest] = useState<DartHitEvent | null>(null)
+
+  const visitDartsRef = useRef<VisitDart[]>([])
+  const lastSavedSignatureRef = useRef<string>('')
+
+  useEffect(() => {
+    visitDartsRef.current = visitDarts
+  }, [visitDarts])
 
   const refreshCameras = useCallback(() => {
     try {
@@ -97,26 +121,131 @@ export function DebugCameraScreen() {
   useEffect(() => {
     if (stats.isCalibrated || !stats.activeCameraId) return
     setVisitDarts([])
+    setLastCompletedVisit([])
+    setEditingSlotIndex(null)
     setLastTapTest(null)
     setCalibrating(false)
     setCalibrationDraft([])
     setStatusMessage('Calibrate the board for this camera, then capture an empty board.')
   }, [stats.activeCameraId, stats.isCalibrated])
 
-  const handleDartDetected = useCallback((hit: DartHitEvent) => {
-    setVisitDarts((prev) => {
-      const next = prev.length >= 3 ? [hit] : [...prev, hit]
-      return next
-    })
-    setStatusMessage(
-      `${needsReview(hit) ? 'Check the tip' : 'Detected'} · ${hit.label} (${hit.score} pts) at (${hit.xMm.toFixed(1)}, ${hit.yMm.toFixed(1)}) mm`
-    )
-  }, [])
+  const savePhotoForDarts = useCallback(
+    async (dartsToSave: readonly VisitDart[], reason: 'manual' | 'auto') => {
+      const view = cameraRef.current
+      if (!view || dartsToSave.length === 0) return
+      const signature = dartsToSave
+        .map((d) => `${d.detected.id}:${d.detected.label}->${d.label}`)
+        .join('|')
+      if (reason === 'auto' && signature === lastSavedSignatureRef.current) return
+
+      setSavingPhoto(true)
+      try {
+        const calibration = view.getCalibrationPoints()
+        const { caption, metadataJson } = buildVisitPhotoPayload({
+          darts: dartsToSave,
+          calibration,
+          cameraName: stats.activeCameraName,
+          resolutionWidth: stats.resolutionWidth,
+          resolutionHeight: stats.resolutionHeight,
+        })
+        const ok = await view.saveVisitPhoto(caption, metadataJson)
+        if (ok) {
+          lastSavedSignatureRef.current = signature
+          setSavedPhotoCount((c) => c + 1)
+          const tag = hasCorrectedDart(dartsToSave) ? 'Corrected 3-dart photo' : 'Board photo'
+          setLastSavedNotice(`${tag} saved to Photos`)
+          setStatusMessage(`${tag} saved to iPad Photos with score metadata.`)
+        } else {
+          setStatusMessage(
+            'Could not save to Photos — allow Photos access in iPadOS Settings for NitroDarts.'
+          )
+        }
+      } catch (err) {
+        setStatusMessage(`Save photo error: ${String(err)}`)
+      } finally {
+        setSavingPhoto(false)
+      }
+    },
+    [stats.activeCameraName, stats.resolutionWidth, stats.resolutionHeight]
+  )
+
+  const handleDartDetected = useCallback(
+    (hit: DartHitEvent) => {
+      const prev = visitDartsRef.current
+      if (prev.length >= DARTS_PER_VISIT) return
+
+      const next = addDartToVisit(prev, hit)
+      visitDartsRef.current = next
+      setVisitDarts(next)
+      setLastSavedNotice(null)
+
+      if (next.length >= DARTS_PER_VISIT) {
+        setLastCompletedVisit(next)
+        const total = visitTotalScore(next)
+        setStatusMessage(
+          `Dart 3/3: ${hit.label} (${hit.score}) · Visit total ${total}. Pull the 3 darts to reset.`
+        )
+        // If Dart 1 or 2 was corrected before Dart 3 landed, auto-save the complete 3-dart photo now!
+        if (autoSaveFixes && hasCorrectedDart(next)) {
+          void savePhotoForDarts(next, 'auto')
+        }
+      } else {
+        setStatusMessage(
+          `Dart ${next.length}/3: ${needsReview(hit) ? 'Check tip · ' : ''}${hit.label} (${hit.score} pts) · Throw Dart ${next.length + 1}`
+        )
+      }
+    },
+    [autoSaveFixes, savePhotoForDarts]
+  )
 
   const handleBoardCleared = useCallback(() => {
+    const prev = visitDartsRef.current
+    if (prev.length > 0) {
+      setLastCompletedVisit(prev)
+      if (autoSaveFixes && hasCorrectedDart(prev)) {
+        void savePhotoForDarts(prev, 'auto')
+      }
+    }
+    visitDartsRef.current = []
     setVisitDarts([])
-    setStatusMessage('Board cleared — ready for next 3 darts.')
-  }, [])
+    setEditingSlotIndex(null)
+    setStatusMessage('All 3 darts pulled — reset and ready for Dart 1 of 3.')
+  }, [autoSaveFixes, savePhotoForDarts])
+
+  const handleApplyDartAdjustment = useCallback(
+    (slotIndex: number, segment: number, multiplier: ScoreMultiplier) => {
+      const targetList = visitDarts.length > 0 ? visitDarts : lastCompletedVisit
+      const updated = adjustDartInVisit(targetList, slotIndex, segment, multiplier)
+      const adjustedDart = updated[slotIndex]
+
+      if (visitDarts.length > 0) {
+        visitDartsRef.current = updated
+        setVisitDarts(updated)
+        if (updated.length >= DARTS_PER_VISIT) {
+          setLastCompletedVisit(updated)
+        }
+      } else {
+        setLastCompletedVisit(updated)
+      }
+      setEditingSlotIndex(null)
+
+      if (adjustedDart) {
+        setStatusMessage(
+          `Adjusted Dart ${adjustedDart.slot}: ${adjustedDart.detected.label} -> ${adjustedDart.label} (${adjustedDart.score} pts).`
+        )
+      }
+
+      // Auto-save immediately if all 3 darts are thrown (or if editing the just-pulled visit)
+      if (
+        autoSaveFixes &&
+        hasCorrectedDart(updated) &&
+        (updated.length >= DARTS_PER_VISIT || visitDarts.length === 0)
+      ) {
+        void savePhotoForDarts(updated, 'auto')
+      }
+    },
+    [autoSaveFixes, lastCompletedVisit, savePhotoForDarts, visitDarts]
+  )
 
   const handleTapPoint = useCallback(
     (normX: number, normY: number) => {
@@ -132,7 +261,12 @@ export function DebugCameraScreen() {
         }
 
         const ok = cameraRef.current?.setCalibrationPoints(nextPoints) ?? false
-        if (ok) setVisitDarts([])
+        if (ok) {
+          visitDartsRef.current = []
+          setVisitDarts([])
+          setLastCompletedVisit([])
+          setEditingSlotIndex(null)
+        }
         setCalibrating(false)
         setCalibrationDraft([])
         setStatusMessage(
@@ -172,7 +306,10 @@ export function DebugCameraScreen() {
     try {
       const pts = await cameraRef.current.autoCalibrateBoard()
       if (pts.length === 4) {
+        visitDartsRef.current = []
         setVisitDarts([])
+        setLastCompletedVisit([])
+        setEditingSlotIndex(null)
         setLastTapTest(null)
         setStatusMessage(
           'Tap the middle of single 20 to check orientation. If it reads S20 and the grid fits, capture the empty board. Otherwise use Calibrate 4 Wires.'
@@ -193,8 +330,10 @@ export function DebugCameraScreen() {
     try {
       const ok = await cameraRef.current.captureReference()
       if (ok) {
+        visitDartsRef.current = []
         setVisitDarts([])
-        setStatusMessage('Empty board captured & detector armed! Throw a dart or tap Detect Now.')
+        setEditingSlotIndex(null)
+        setStatusMessage('Empty board captured & armed! Throw Dart 1 of 3.')
       } else {
         setStatusMessage('Reference capture canceled.')
       }
@@ -205,6 +344,10 @@ export function DebugCameraScreen() {
 
   const runDetectNow = useCallback(async () => {
     if (!cameraRef.current) return
+    if (visitDartsRef.current.length >= DARTS_PER_VISIT) {
+      setStatusMessage('3/3 darts already registered — pull the darts out or tap Reset Turn.')
+      return
+    }
     setStatusMessage('Running manual dart detection against baseline...')
     try {
       const found = await cameraRef.current.detectNow()
@@ -216,20 +359,30 @@ export function DebugCameraScreen() {
     }
   }, [])
 
-  const handleClearVisit = useCallback(() => {
+  const handleResetVisit = useCallback(() => {
     cameraRef.current?.resetVisit()
+    visitDartsRef.current = []
     setVisitDarts([])
-    setStatusMessage('Visit cleared — baseline reset to empty board.')
+    setEditingSlotIndex(null)
+    setStatusMessage('Turn reset — ready for Dart 1 of 3.')
   }, [])
 
-  const handleUndoLastDart = useCallback(() => {
-    setVisitDarts((prev) => prev.slice(0, -1))
-  }, [])
+  const displayedDarts = visitDarts.length > 0 ? visitDarts : lastCompletedVisit
+  const showingLastCompleted = visitDarts.length === 0 && lastCompletedVisit.length > 0
+  const visitTotal = useMemo(() => visitTotalScore(displayedDarts), [displayedDarts])
+  const visitCorrected = useMemo(() => hasCorrectedDart(displayedDarts), [displayedDarts])
+  const isWaitingForPull = visitDarts.length >= DARTS_PER_VISIT
 
-  const visitTotal = useMemo(
-    () => visitDarts.reduce((sum, dart) => sum + dart.score, 0),
-    [visitDarts]
-  )
+  const editingDart =
+    editingSlotIndex !== null ? (displayedDarts[editingSlotIndex] ?? null) : null
+
+  const turnStatusLabel = isWaitingForPull
+    ? '3/3 · Pull darts to reset'
+    : visitDarts.length === 0
+      ? showingLastCompleted
+        ? 'Last turn · Throw Dart 1'
+        : 'Throw Dart 1 of 3'
+      : `Throw Dart ${visitDarts.length + 1} of 3`
 
   const currentCalibrationStep = calibrating
     ? CALIBRATION_WIRE_STEPS[calibrationDraft.length]
@@ -316,7 +469,9 @@ export function DebugCameraScreen() {
               ? 'bg-warning-soft border-warning'
               : cameraError
                 ? 'bg-danger-soft border-danger'
-                : 'bg-surface border-border'
+                : isWaitingForPull
+                  ? 'bg-success-soft border-success'
+                  : 'bg-surface border-border'
           )}
         >
           <Text
@@ -326,7 +481,9 @@ export function DebugCameraScreen() {
                 ? 'text-warning font-semibold'
                 : cameraError
                   ? 'text-danger font-semibold'
-                  : 'text-muted'
+                  : isWaitingForPull
+                    ? 'text-success font-semibold'
+                    : 'text-muted'
             )}
           >
             {currentCalibrationStep
@@ -336,251 +493,323 @@ export function DebugCameraScreen() {
         </View>
       </View>
 
-      {/* Right: Score & Debug Control Sidebar */}
-      <View className="w-[360px] border-l border-border bg-surface">
+      {/* Right: 3-Dart Turn Score, Adjustment & Debug Sidebar */}
+      <View className="w-[380px] border-l border-border bg-surface">
         <ScrollView className="flex-1">
           <View className="p-3.5 gap-3.5 pb-6">
-          {/* Score Card */}
-          <View className="rounded-2xl bg-background border border-border p-4 gap-3">
-            <View className="flex-row items-center justify-between">
-              <Text className="text-muted text-xs font-semibold uppercase">
-                Current Visit
-              </Text>
-              <Text className="text-accent text-3xl font-bold font-mono">
-                {visitTotal}
-              </Text>
-            </View>
-
-            <View className="flex-row gap-2">
-              {[0, 1, 2].map((slot) => {
-                const dart = visitDarts[slot]
-                return (
-                  <View
-                    key={slot}
+            {/* 3-Dart Visit Score Card */}
+            <View className="rounded-2xl bg-background border border-border p-4 gap-3">
+              <View className="flex-row items-center justify-between">
+                <View className="gap-0.5">
+                  <Text className="text-muted text-xs font-semibold uppercase">
+                    3-Dart Turn
+                  </Text>
+                  <Text
                     className={cn(
-                      'flex-1 rounded-xl border p-2.5 items-center gap-0.5',
-                      dart
-                        ? 'bg-surface-secondary border-accent'
-                        : 'bg-surface border-border'
+                      'text-xs font-semibold',
+                      isWaitingForPull ? 'text-success' : 'text-accent'
                     )}
                   >
-                    <Text className={cn('text-xs', dart && needsReview(dart) ? 'text-warning' : 'text-muted')}>
-                      {dart && needsReview(dart) ? 'Check tip' : `Dart ${slot + 1}`}
-                    </Text>
-                    <Text className="text-foreground text-lg font-bold font-mono">
-                      {dart ? dart.label : '—'}
-                    </Text>
-                    <Text className="text-muted text-xs font-mono">
-                      {dart ? `${dart.score} pts` : ' '}
-                    </Text>
-                  </View>
-                )
-              })}
-            </View>
-
-            <View className="flex-row gap-2">
-              <ActionButton
-                label="Undo"
-                onPress={handleUndoLastDart}
-                disabled={visitDarts.length === 0}
-                className="flex-1"
-              />
-              <ActionButton
-                label="Clear Visit"
-                onPress={handleClearVisit}
-                variant="danger"
-                className="flex-1"
-              />
-            </View>
-          </View>
-
-          {/* Setup & Calibration Card */}
-          <View className="rounded-2xl bg-background border border-border p-3.5 gap-2.5">
-            <Text className="text-muted text-xs font-semibold uppercase">
-              1. Calibration & Reference
-            </Text>
-
-            <View className="flex-row gap-2">
-              <ActionButton
-                label={calibrating ? 'Restart 4 Wires' : 'Calibrate 4 Wires'}
-                onPress={startManualCalibration}
-                variant={calibrating ? 'active' : 'primary'}
-                className="flex-1"
-              />
-              <ActionButton
-                label="Auto Rings"
-                onPress={() => void runAutoCalibrate()}
-                className="flex-1"
-              />
-            </View>
-
-            <View className="flex-row gap-2">
-              <ActionButton
-                label={stats.hasReference ? 'Recapture Empty' : 'Capture Empty Board'}
-                onPress={() => void runCaptureReference()}
-                variant={stats.isCalibrated && !stats.hasReference ? 'primary' : 'secondary'}
-                disabled={!stats.isCalibrated}
-                className="flex-1"
-              />
-              <ActionButton
-                label="Detect Now"
-                onPress={() => void runDetectNow()}
-                disabled={!stats.isCalibrated || !stats.hasReference}
-              />
-            </View>
-
-            <View className="flex-row gap-2">
-              <ActionButton
-                label={autoDetectEnabled ? 'Auto-Detect: ON' : 'Auto-Detect: OFF'}
-                onPress={() => setAutoDetectEnabled((v) => !v)}
-                variant={autoDetectEnabled ? 'active' : 'secondary'}
-                className="flex-1"
-              />
-              <ActionButton
-                label={showOverlay ? 'Grid: ON' : 'Grid: OFF'}
-                onPress={() => setShowOverlay((v) => !v)}
-                variant={showOverlay ? 'active' : 'secondary'}
-                className="flex-1"
-              />
-            </View>
-          </View>
-
-          {/* Camera Picker Card */}
-          <View className="rounded-2xl bg-background border border-border p-3.5 gap-2.5">
-            <View className="flex-row items-center justify-between">
-              <Text className="text-muted text-xs font-semibold uppercase">
-                2. Camera Source
-              </Text>
-              <Pressable onPress={refreshCameras} className="btn-press px-2 py-1">
-                <Text className="text-accent text-xs font-semibold">Refresh</Text>
-              </Pressable>
-            </View>
-
-            <View className="gap-1.5">
-              {cameras.length === 0 ? (
-                <Text className="text-muted text-xs">
-                  No cameras listed yet. Plug in USB-C webcam and tap Refresh.
+                    {turnStatusLabel}
+                  </Text>
+                </View>
+                <Text className="text-accent text-3xl font-bold font-mono">
+                  {visitTotal}
                 </Text>
-              ) : (
-                cameras.map((cam) => {
-                  const isActive =
-                    selectedDeviceId === cam.id ||
-                    (selectedDeviceId === '' && stats.activeCameraId === cam.id)
+              </View>
+
+              <View className="flex-row gap-2">
+                {[0, 1, 2].map((slot) => {
+                  const dart = displayedDarts[slot]
+                  const isEditing = editingSlotIndex === slot
+                  const showCheck = dart && !dart.corrected && needsReview(dart.detected)
                   return (
                     <Pressable
-                      key={cam.id}
-                      onPress={() => {
-                        setCameraError(null)
-                        setSelectedDeviceId(cam.id)
-                      }}
+                      key={slot}
+                      disabled={!dart}
+                      onPress={() => setEditingSlotIndex((cur) => (cur === slot ? null : slot))}
                       className={cn(
-                        'btn-press flex-row items-center justify-between rounded-xl border px-3 py-2',
-                        isActive
-                          ? 'bg-accent-soft border-accent'
-                          : 'bg-surface border-border'
+                        'btn-press flex-1 rounded-xl border p-2.5 items-center gap-0.5',
+                        isEditing
+                          ? 'bg-warning-soft border-warning'
+                          : dart?.corrected
+                            ? 'bg-accent-soft border-accent'
+                            : dart
+                              ? 'bg-surface-secondary border-border'
+                              : 'bg-surface border-border'
                       )}
                     >
                       <Text
                         className={cn(
-                          'text-xs font-medium flex-1',
-                          isActive ? 'text-accent' : 'text-foreground'
+                          'text-xs',
+                          dart?.corrected
+                            ? 'text-accent font-semibold'
+                            : showCheck
+                              ? 'text-warning font-semibold'
+                              : 'text-muted'
                         )}
                       >
-                        {cam.name}
+                        {dart?.corrected
+                          ? `Fixed #${slot + 1}`
+                          : showCheck
+                            ? 'Check tip'
+                            : `Dart ${slot + 1}`}
+                      </Text>
+                      <Text className="text-foreground text-lg font-bold font-mono">
+                        {dart ? dart.label : '—'}
                       </Text>
                       <Text className="text-muted text-xs font-mono">
-                        {cam.isExternal ? 'USB-C' : cam.position}
+                        {dart
+                          ? dart.corrected
+                            ? `was ${dart.detected.label}`
+                            : `${dart.score} pts`
+                          : ' '}
                       </Text>
                     </Pressable>
                   )
-                })
-              )}
-            </View>
-
-            <ActionButton
-              label={
-                lockControls
-                  ? `Focus/Exp Lock: ON (${stats.isExposureLocked ? 'Locked' : 'Auto'})`
-                  : 'Focus/Exp Lock: OFF'
-              }
-              onPress={() => setLockControls((v) => !v)}
-              variant={lockControls ? 'active' : 'secondary'}
-            />
-          </View>
-
-          {/* Debug Telemetry & Threshold Tuning */}
-          <View className="rounded-2xl bg-background border border-border p-3.5 gap-2">
-            <Text className="text-muted text-xs font-semibold uppercase">
-              3. Vision Debug
-            </Text>
-
-            <View className="flex-row justify-between">
-              <Text className="text-muted text-xs">Motion</Text>
-              <Text className="text-foreground text-xs font-mono">
-                {(stats.motionScore * 100).toFixed(2)}% (thr {(motionThreshold * 100).toFixed(1)}%)
-              </Text>
-            </View>
-            <View className="flex-row justify-between">
-              <Text className="text-muted text-xs">Changed Pixels</Text>
-              <Text className="text-foreground text-xs font-mono">
-                {Math.round(stats.diffPixels)} px (diff thr {diffThreshold})
-              </Text>
-            </View>
-
-            <View className="flex-row gap-2 pt-1">
-              <ActionButton
-                label="Diff -"
-                onPress={() => setDiffThreshold((v) => Math.max(10, v - 4))}
-                className="flex-1"
-              />
-              <ActionButton
-                label="Diff +"
-                onPress={() => setDiffThreshold((v) => Math.min(80, v + 4))}
-                className="flex-1"
-              />
-              <ActionButton
-                label="Mot -"
-                onPress={() =>
-                  setMotionThreshold((v) => Math.max(0.004, Number((v - 0.003).toFixed(3))))
-                }
-                className="flex-1"
-              />
-              <ActionButton
-                label="Mot +"
-                onPress={() =>
-                  setMotionThreshold((v) => Math.min(0.08, Number((v + 0.003).toFixed(3))))
-                }
-                className="flex-1"
-              />
-            </View>
-
-            {visitDarts.length > 0 ? (
-              <View className="rounded-xl bg-surface border border-border p-2.5 mt-1 gap-1">
-                <Text className="text-muted text-xs font-semibold">Last Detected Dart</Text>
-                {(() => {
-                  const last = visitDarts[visitDarts.length - 1]
-                  if (!last) return null
-                  return (
-                    <Text className="text-foreground text-xs font-mono">
-                      {last.label} ({last.score}) · ({last.xMm.toFixed(1)}, {last.yMm.toFixed(1)}) mm
-                      · r={last.rMm.toFixed(1)} · {needsReview(last) ? 'Check tip' : 'Clear'} ·{' '}
-                      {Math.round(last.diffPixels)}px
-                    </Text>
-                  )
-                })()}
+                })}
               </View>
-            ) : null}
 
-            {lastTapTest ? (
-              <View className="rounded-xl bg-surface border border-border p-2.5 gap-1">
-                <Text className="text-muted text-xs font-semibold">Last Tap Probe</Text>
-                <Text className="text-accent text-xs font-mono">
-                  {lastTapTest.label} ({lastTapTest.score} pts) · ({lastTapTest.xMm.toFixed(1)},{' '}
-                  {lastTapTest.yMm.toFixed(1)}) mm
+              {displayedDarts.length > 0 && !editingDart ? (
+                <Text className="text-muted text-xs text-center">
+                  Tap any dart above to adjust a wrong score
+                </Text>
+              ) : null}
+
+              {/* Inline Score Adjuster when user taps a dart */}
+              {editingDart && editingSlotIndex !== null ? (
+                <DartScoreEditor
+                  dart={editingDart}
+                  onApply={(seg, mult) => handleApplyDartAdjustment(editingSlotIndex, seg, mult)}
+                  onClose={() => setEditingSlotIndex(null)}
+                />
+              ) : null}
+
+              {/* Save 3-dart training photo to iPad Photos */}
+              <View className="gap-2 pt-1">
+                <ActionButton
+                  label={
+                    savingPhoto
+                      ? 'Saving to Photos...'
+                      : visitCorrected
+                        ? 'Save Corrected 3-Dart Photo to Photos'
+                        : 'Save 3-Dart Photo to Photos'
+                  }
+                  onPress={() => void savePhotoForDarts(displayedDarts, 'manual')}
+                  variant={visitCorrected ? 'primary' : 'secondary'}
+                  disabled={displayedDarts.length === 0 || savingPhoto}
+                />
+
+                <View className="flex-row gap-2">
+                  <ActionButton
+                    label={autoSaveFixes ? 'Auto-Save Fixes: ON' : 'Auto-Save Fixes: OFF'}
+                    onPress={() => setAutoSaveFixes((v) => !v)}
+                    variant={autoSaveFixes ? 'active' : 'secondary'}
+                    className="flex-1"
+                  />
+                  <ActionButton
+                    label="Reset Turn"
+                    onPress={handleResetVisit}
+                    variant="danger"
+                  />
+                </View>
+
+                {lastSavedNotice || savedPhotoCount > 0 ? (
+                  <Text className="text-success text-xs font-mono text-center">
+                    {lastSavedNotice ?? 'Photos saved'} · {savedPhotoCount} saved this session
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+
+            {/* Setup & Calibration Card */}
+            <View className="rounded-2xl bg-background border border-border p-3.5 gap-2.5">
+              <Text className="text-muted text-xs font-semibold uppercase">
+                1. Calibration & Reference
+              </Text>
+
+              <View className="flex-row gap-2">
+                <ActionButton
+                  label={calibrating ? 'Restart 4 Wires' : 'Calibrate 4 Wires'}
+                  onPress={startManualCalibration}
+                  variant={calibrating ? 'active' : 'primary'}
+                  className="flex-1"
+                />
+                <ActionButton
+                  label="Auto Rings"
+                  onPress={() => void runAutoCalibrate()}
+                  className="flex-1"
+                />
+              </View>
+
+              <View className="flex-row gap-2">
+                <ActionButton
+                  label={stats.hasReference ? 'Recapture Empty' : 'Capture Empty Board'}
+                  onPress={() => void runCaptureReference()}
+                  variant={stats.isCalibrated && !stats.hasReference ? 'primary' : 'secondary'}
+                  disabled={!stats.isCalibrated}
+                  className="flex-1"
+                />
+                <ActionButton
+                  label="Detect Now"
+                  onPress={() => void runDetectNow()}
+                  disabled={!stats.isCalibrated || !stats.hasReference || isWaitingForPull}
+                />
+              </View>
+
+              <View className="flex-row gap-2">
+                <ActionButton
+                  label={autoDetectEnabled ? 'Auto-Detect: ON' : 'Auto-Detect: OFF'}
+                  onPress={() => setAutoDetectEnabled((v) => !v)}
+                  variant={autoDetectEnabled ? 'active' : 'secondary'}
+                  className="flex-1"
+                />
+                <ActionButton
+                  label={showOverlay ? 'Grid: ON' : 'Grid: OFF'}
+                  onPress={() => setShowOverlay((v) => !v)}
+                  variant={showOverlay ? 'active' : 'secondary'}
+                  className="flex-1"
+                />
+              </View>
+            </View>
+
+            {/* Camera Picker Card */}
+            <View className="rounded-2xl bg-background border border-border p-3.5 gap-2.5">
+              <View className="flex-row items-center justify-between">
+                <Text className="text-muted text-xs font-semibold uppercase">
+                  2. Camera Source
+                </Text>
+                <Pressable onPress={refreshCameras} className="btn-press px-2 py-1">
+                  <Text className="text-accent text-xs font-semibold">Refresh</Text>
+                </Pressable>
+              </View>
+
+              <View className="gap-1.5">
+                {cameras.length === 0 ? (
+                  <Text className="text-muted text-xs">
+                    No cameras listed yet. Plug in USB-C webcam and tap Refresh.
+                  </Text>
+                ) : (
+                  cameras.map((cam) => {
+                    const isActive =
+                      selectedDeviceId === cam.id ||
+                      (selectedDeviceId === '' && stats.activeCameraId === cam.id)
+                    return (
+                      <Pressable
+                        key={cam.id}
+                        onPress={() => {
+                          setCameraError(null)
+                          setSelectedDeviceId(cam.id)
+                        }}
+                        className={cn(
+                          'btn-press flex-row items-center justify-between rounded-xl border px-3 py-2',
+                          isActive
+                            ? 'bg-accent-soft border-accent'
+                            : 'bg-surface border-border'
+                        )}
+                      >
+                        <Text
+                          className={cn(
+                            'text-xs font-medium flex-1',
+                            isActive ? 'text-accent' : 'text-foreground'
+                          )}
+                        >
+                          {cam.name}
+                        </Text>
+                        <Text className="text-muted text-xs font-mono">
+                          {cam.isExternal ? 'USB-C' : cam.position}
+                        </Text>
+                      </Pressable>
+                    )
+                  })
+                )}
+              </View>
+
+              <ActionButton
+                label={
+                  lockControls
+                    ? `Focus/Exp Lock: ON (${stats.isExposureLocked ? 'Locked' : 'Auto'})`
+                    : 'Focus/Exp Lock: OFF'
+                }
+                onPress={() => setLockControls((v) => !v)}
+                variant={lockControls ? 'active' : 'secondary'}
+              />
+            </View>
+
+            {/* Debug Telemetry & Threshold Tuning */}
+            <View className="rounded-2xl bg-background border border-border p-3.5 gap-2">
+              <Text className="text-muted text-xs font-semibold uppercase">
+                3. Vision Debug
+              </Text>
+
+              <View className="flex-row justify-between">
+                <Text className="text-muted text-xs">Motion</Text>
+                <Text className="text-foreground text-xs font-mono">
+                  {(stats.motionScore * 100).toFixed(2)}% (thr {(motionThreshold * 100).toFixed(1)}%)
                 </Text>
               </View>
-            ) : null}
-          </View>
+              <View className="flex-row justify-between">
+                <Text className="text-muted text-xs">Changed Pixels</Text>
+                <Text className="text-foreground text-xs font-mono">
+                  {Math.round(stats.diffPixels)} px (diff thr {diffThreshold})
+                </Text>
+              </View>
+
+              <View className="flex-row gap-2 pt-1">
+                <ActionButton
+                  label="Diff -"
+                  onPress={() => setDiffThreshold((v) => Math.max(10, v - 4))}
+                  className="flex-1"
+                />
+                <ActionButton
+                  label="Diff +"
+                  onPress={() => setDiffThreshold((v) => Math.min(80, v + 4))}
+                  className="flex-1"
+                />
+                <ActionButton
+                  label="Mot -"
+                  onPress={() =>
+                    setMotionThreshold((v) => Math.max(0.004, Number((v - 0.003).toFixed(3))))
+                  }
+                  className="flex-1"
+                />
+                <ActionButton
+                  label="Mot +"
+                  onPress={() =>
+                    setMotionThreshold((v) => Math.min(0.08, Number((v + 0.003).toFixed(3))))
+                  }
+                  className="flex-1"
+                />
+              </View>
+
+              {displayedDarts.length > 0 ? (
+                <View className="rounded-xl bg-surface border border-border p-2.5 mt-1 gap-1">
+                  <Text className="text-muted text-xs font-semibold">Last Detected Dart</Text>
+                  {(() => {
+                    const last = displayedDarts[displayedDarts.length - 1]
+                    if (!last) return null
+                    return (
+                      <Text className="text-foreground text-xs font-mono">
+                        {last.detected.label} ({last.detected.score}) · ({last.detected.xMm.toFixed(1)},{' '}
+                        {last.detected.yMm.toFixed(1)}) mm · r={last.detected.rMm.toFixed(1)} ·{' '}
+                        {needsReview(last.detected) ? 'Check tip' : 'Clear'} ·{' '}
+                        {Math.round(last.detected.diffPixels)}px
+                      </Text>
+                    )
+                  })()}
+                </View>
+              ) : null}
+
+              {lastTapTest ? (
+                <View className="rounded-xl bg-surface border border-border p-2.5 gap-1">
+                  <Text className="text-muted text-xs font-semibold">Last Tap Probe</Text>
+                  <Text className="text-accent text-xs font-mono">
+                    {lastTapTest.label} ({lastTapTest.score} pts) · ({lastTapTest.xMm.toFixed(1)},{' '}
+                    {lastTapTest.yMm.toFixed(1)}) mm
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           </View>
         </ScrollView>
       </View>
