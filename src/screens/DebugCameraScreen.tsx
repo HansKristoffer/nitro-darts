@@ -12,6 +12,10 @@ import {
 } from 'app-dartcamera'
 import { ActionButton } from '~/components/ActionButton'
 import { DartScoreEditor } from '~/components/DartScoreEditor'
+import {
+  loadCameraCalibration,
+  saveCameraCalibration,
+} from '~/darts/calibrationStorage'
 import { CALIBRATION_WIRE_STEPS } from '~/darts/scoring'
 import {
   addDartToVisit,
@@ -57,6 +61,7 @@ export function DebugCameraScreen() {
 
   const [showOverlay, setShowOverlay] = useState<boolean>(true)
   const [autoDetectEnabled, setAutoDetectEnabled] = useState<boolean>(true)
+  const [autoRealignEnabled, setAutoRealignEnabled] = useState<boolean>(true)
   const [lockControls, setLockControls] = useState<boolean>(true)
   const [autoSaveFixes, setAutoSaveFixes] = useState<boolean>(true)
   const [diffThreshold, setDiffThreshold] = useState<number>(28)
@@ -71,10 +76,12 @@ export function DebugCameraScreen() {
   const [savingPhoto, setSavingPhoto] = useState<boolean>(false)
   const [savedPhotoCount, setSavedPhotoCount] = useState<number>(0)
   const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null)
+  const [lastRealignNotice, setLastRealignNotice] = useState<string | null>(null)
   const [lastTapTest, setLastTapTest] = useState<DartHitEvent | null>(null)
 
   const visitDartsRef = useRef<VisitDart[]>([])
   const lastSavedSignatureRef = useRef<string>('')
+  const restoredForCameraRef = useRef<string>('')
 
   useEffect(() => {
     visitDartsRef.current = visitDarts
@@ -126,8 +133,48 @@ export function DebugCameraScreen() {
     setLastTapTest(null)
     setCalibrating(false)
     setCalibrationDraft([])
+
+    // Auto-restore saved calibration once per camera activation so you don't have to recalibrate daily.
+    if (restoredForCameraRef.current !== stats.activeCameraId && cameraRef.current) {
+      restoredForCameraRef.current = stats.activeCameraId
+      const saved = loadCameraCalibration({
+        cameraId: stats.activeCameraId,
+        cameraName: stats.activeCameraName,
+      })
+      if (saved && cameraRef.current.setCalibrationPoints(saved.points)) {
+        setLastRealignNotice('Restored saved calibration')
+        setStatusMessage(
+          `Restored calibration for ${stats.activeCameraName}. Verify grid or tap Capture Empty Board.`
+        )
+        return
+      }
+    }
+
     setStatusMessage('Calibrate the board for this camera, then capture an empty board.')
-  }, [stats.activeCameraId, stats.isCalibrated])
+  }, [stats.activeCameraId, stats.activeCameraName, stats.isCalibrated])
+
+  const handleCalibrationUpdated = useCallback(
+    (points: CalibrationPoint[], driftPx: number) => {
+      if (points.length === 4 && (stats.activeCameraId || stats.activeCameraName)) {
+        saveCameraCalibration({
+          cameraId: stats.activeCameraId,
+          cameraName: stats.activeCameraName,
+          points,
+        })
+      }
+      const msg =
+        driftPx >= 0.5
+          ? `Auto-realigned (+${driftPx.toFixed(1)} px)`
+          : 'Calibration verified on empty board'
+      setLastRealignNotice(msg)
+      if (driftPx >= 0.5) {
+        setStatusMessage(
+          `Camera shifted ${driftPx.toFixed(1)} px — grid & empty board automatically re-aligned.`
+        )
+      }
+    },
+    [stats.activeCameraId, stats.activeCameraName]
+  )
 
   const savePhotoForDarts = useCallback(
     async (dartsToSave: readonly VisitDart[], reason: 'manual' | 'auto') => {
@@ -262,10 +309,17 @@ export function DebugCameraScreen() {
 
         const ok = cameraRef.current?.setCalibrationPoints(nextPoints) ?? false
         if (ok) {
+          const refined = cameraRef.current?.getCalibrationPoints() ?? nextPoints
+          saveCameraCalibration({
+            cameraId: stats.activeCameraId,
+            cameraName: stats.activeCameraName,
+            points: refined.length === 4 ? refined : nextPoints,
+          })
           visitDartsRef.current = []
           setVisitDarts([])
           setLastCompletedVisit([])
           setEditingSlotIndex(null)
+          setLastRealignNotice('Saved 4-wire calibration')
         }
         setCalibrating(false)
         setCalibrationDraft([])
@@ -306,11 +360,17 @@ export function DebugCameraScreen() {
     try {
       const pts = await cameraRef.current.autoCalibrateBoard()
       if (pts.length === 4) {
+        saveCameraCalibration({
+          cameraId: stats.activeCameraId,
+          cameraName: stats.activeCameraName,
+          points: pts,
+        })
         visitDartsRef.current = []
         setVisitDarts([])
         setLastCompletedVisit([])
         setEditingSlotIndex(null)
         setLastTapTest(null)
+        setLastRealignNotice('Saved auto-ring calibration')
         setStatusMessage(
           'Tap the middle of single 20 to check orientation. If it reads S20 and the grid fits, capture the empty board. Otherwise use Calibrate 4 Wires.'
         )
@@ -399,12 +459,14 @@ export function DebugCameraScreen() {
               deviceId={selectedDeviceId}
               running={true}
               autoDetectEnabled={autoDetectEnabled}
+              autoRealignEnabled={autoRealignEnabled}
               showOverlay={showOverlay}
               lockCameraControls={lockControls}
               motionThreshold={motionThreshold}
               diffThreshold={diffThreshold}
               onDartDetected={handleDartDetected}
               onBoardCleared={handleBoardCleared}
+              onCalibrationUpdated={handleCalibrationUpdated}
               onTapPoint={handleTapPoint}
               onDebugStats={setStats}
               onCameraError={setCameraError}
@@ -671,6 +733,16 @@ export function DebugCameraScreen() {
                   className="flex-1"
                 />
               </View>
+
+              <ActionButton
+                label={
+                  autoRealignEnabled
+                    ? `Auto-Realign on Drift: ON${lastRealignNotice ? ` · ${lastRealignNotice}` : ''}`
+                    : 'Auto-Realign on Drift: OFF'
+                }
+                onPress={() => setAutoRealignEnabled((v) => !v)}
+                variant={autoRealignEnabled ? 'active' : 'secondary'}
+              />
             </View>
 
             {/* Camera Picker Card */}

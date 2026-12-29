@@ -153,6 +153,12 @@ internal struct DartRingCalibration {
   }
 
   func refine(_ seed: DartHomography) -> DartHomography? {
+    return refineWithQuality(seed)?.homography
+  }
+
+  /// Refines a known calibration seed against the 40 coloured scoring beds and
+  /// returns both the fitted homography and how many beds matched tightly (<= 2.5 mm).
+  func refineWithQuality(_ seed: DartHomography) -> (homography: DartHomography, matchedBeds: Int)? {
     var h = seed
     for tolerance in [18.0, 7.0, 3.0] {
       let beds = matches(h, tolerance: tolerance)
@@ -162,7 +168,8 @@ internal struct DartRingCalibration {
       else { return nil }
       h = fitted
     }
-    return h
+    let matchedBeds = matches(h, tolerance: 2.5).count
+    return (h, matchedBeds)
   }
 
   func automatic() -> DartHomography? {

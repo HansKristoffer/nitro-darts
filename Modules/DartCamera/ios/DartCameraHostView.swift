@@ -63,6 +63,15 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     }
   }
 
+  var autoRealignEnabled: Bool = true {
+    didSet {
+      let enabled = autoRealignEnabled
+      videoQueue.async { [weak self] in
+        self?.engine.autoRealignEnabled = enabled
+      }
+    }
+  }
+
   var motionThreshold: Double = 0.015 {
     didSet {
       let value = motionThreshold
@@ -83,6 +92,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
   var onDartDetected: (any Callback<(DartHitEvent), Void>)?
   var onBoardCleared: (any Callback<(), Void>)?
+  var onCalibrationUpdated: (any Callback<([CalibrationPoint], Double), Void>)?
   var onTapPoint: (any Callback<(Double, Double), Void>)?
   var onDebugStats: (any Callback<(CameraDebugStats), Void>)?
   var onCameraError: (any Callback<(String), Void>)?
@@ -477,6 +487,13 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     let wasCalibrated = engine.homography != nil
     let result = engine.processFrame(frame, timestamp: now)
     if wasCalibrated && engine.homography == nil { refreshOverlayOnMain() }
+
+    if let realigned = engine.consumeRealignEvent() {
+      refreshOverlayOnMain()
+      DispatchQueue.main.async { [weak self] in
+        self?.onCalibrationUpdated?.callAndForget((realigned.points, realigned.driftPx))
+      }
+    }
 
     if let detected = result.detected {
       refreshOverlayOnMain()

@@ -1,6 +1,7 @@
 import type { SharedViewProps } from 'nitro-ui-renderer'
 import type { ComponentType, Ref, RefAttributes } from 'react'
 import type {
+  CalibrationPoint,
   CameraDebugStats,
   DartHitEvent,
 } from './DartCameraTypes'
@@ -11,12 +12,14 @@ export interface DartCameraSurfaceProps extends SharedViewProps {
   deviceId?: string
   running?: boolean
   autoDetectEnabled?: boolean
+  autoRealignEnabled?: boolean
   showOverlay?: boolean
   lockCameraControls?: boolean
   motionThreshold?: number
   diffThreshold?: number
   onDartDetected?: (hit: DartHitEvent) => void
   onBoardCleared?: () => void
+  onCalibrationUpdated?: (points: CalibrationPoint[], driftPx: number) => void
   onTapPoint?: (normX: number, normY: number) => void
   onDebugStats?: (stats: CameraDebugStats) => void
   onCameraError?: (message: string) => void
@@ -65,6 +68,9 @@ function getDartCameraHost(): DartCameraHost | null {
     autoDetectEnabled: (view, value) => {
       view.autoDetectEnabled = value ?? true
     },
+    autoRealignEnabled: (view, value) => {
+      view.autoRealignEnabled = value ?? true
+    },
     showOverlay: (view, value) => {
       view.showOverlay = value ?? true
     },
@@ -82,6 +88,9 @@ function getDartCameraHost(): DartCameraHost | null {
     },
     onBoardCleared: (view, cb) => {
       view.onBoardCleared = cb
+    },
+    onCalibrationUpdated: (view, cb) => {
+      view.onCalibrationUpdated = cb
     },
     onTapPoint: (view, cb) => {
       view.onTapPoint = cb
@@ -102,12 +111,14 @@ export function DartCameraSurface({
   deviceId = '',
   running = true,
   autoDetectEnabled = true,
+  autoRealignEnabled = true,
   showOverlay = true,
   lockCameraControls = true,
   motionThreshold = 0.015,
   diffThreshold = 28,
   onDartDetected,
   onBoardCleared,
+  onCalibrationUpdated,
   onTapPoint,
   onDebugStats,
   onCameraError,
@@ -122,12 +133,14 @@ export function DartCameraSurface({
       deviceId={deviceId}
       running={running}
       autoDetectEnabled={autoDetectEnabled}
+      autoRealignEnabled={autoRealignEnabled}
       showOverlay={showOverlay}
       lockCameraControls={lockCameraControls}
       motionThreshold={motionThreshold}
       diffThreshold={diffThreshold}
       onDartDetected={onDartDetected}
       onBoardCleared={onBoardCleared}
+      onCalibrationUpdated={onCalibrationUpdated}
       onTapPoint={onTapPoint}
       onDebugStats={onDebugStats}
       onCameraError={onCameraError}

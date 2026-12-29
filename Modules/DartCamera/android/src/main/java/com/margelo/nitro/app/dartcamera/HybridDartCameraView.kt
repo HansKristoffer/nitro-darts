@@ -16,12 +16,15 @@ class HybridDartCameraView private constructor(
   override var deviceId: String = ""
   override var running: Boolean = true
   override var autoDetectEnabled: Boolean = true
+  override var autoRealignEnabled: Boolean = true
   override var showOverlay: Boolean = true
   override var lockCameraControls: Boolean = true
   override var motionThreshold: Double = 0.015
   override var diffThreshold: Double = 28.0
   override var onDartDetected: Callback<(hit: DartHitEvent) -> Unit>? = null
   override var onBoardCleared: Callback<() -> Unit>? = null
+  override var onCalibrationUpdated:
+    Callback<(points: Array<CalibrationPoint>, driftPx: Double) -> Unit>? = null
   override var onTapPoint: Callback<(normX: Double, normY: Double) -> Unit>? = null
   override var onDebugStats: Callback<(stats: CameraDebugStats) -> Unit>? = null
   override var onCameraError: Callback<(message: String) -> Unit>? = null

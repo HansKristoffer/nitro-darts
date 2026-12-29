@@ -329,4 +329,42 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
   precondition(landed.conversions == 1 && camera.detectNow()?.hit.label == "D3")
   precondition(landed.conversions == 2)
   print("Idle, transient motion, settled capture, removal and paused manual capture passed")
+
+  // Simulate a physical camera bump (+6 px X, +5 px Y) on an empty board and verify
+  // auto-realignment snaps the homography + empty reference onto the shifted view.
+  func shiftImage(_ src: [UInt8], dx: Int, dy: Int) -> [UInt8] {
+    var out = [UInt8](repeating: 40, count: width * height * 3)
+    for y in 0..<height {
+      let sy = y - dy
+      guard sy >= 0 && sy < height else { continue }
+      for x in 0..<width {
+        let sx = x - dx
+        guard sx >= 0 && sx < width else { continue }
+        let di = (y * width + x) * 3
+        let si = (sy * width + sx) * 3
+        out[di] = src[si]
+        out[di + 1] = src[si + 1]
+        out[di + 2] = src[si + 2]
+      }
+    }
+    return out
+  }
+  let bumpEngine = DartVisionEngine()
+  arm(bumpEngine, ref, anchors)
+  let bumpedEmpty = shiftImage(empty, dx: 6, dy: 5)
+  let bumpedEmptyFrame = frame(bumpedEmpty)
+  _ = bumpEngine.processFrame(bumpedEmptyFrame, timestamp: 2.0)
+  _ = bumpEngine.processFrame(bumpedEmptyFrame, timestamp: 2.1)
+  _ = bumpEngine.processFrame(bumpedEmptyFrame, timestamp: 2.6)
+  let realign = bumpEngine.consumeRealignEvent()
+  precondition(realign != nil && realign!.driftPx > 5.0 && realign!.driftPx < 15.0, "Expected camera-bump auto-realign")
+  // Throw T20 onto the shifted board and verify it still scores T20 accurately!
+  var bumpedDart = empty
+  drawDart(&bumpedDart, tip: project(0, -103), slope: 0.02, length: 170)
+  let bumpedDartFrame = frame(shiftImage(bumpedDart, dx: 6, dy: 5))
+  _ = bumpEngine.processFrame(bumpedDartFrame, timestamp: 5.0)
+  _ = bumpEngine.processFrame(bumpedDartFrame, timestamp: 5.1)
+  let hitAfterBump = bumpEngine.processFrame(bumpedDartFrame, timestamp: 5.6).detected?.hit
+  precondition(hitAfterBump?.label == "T20", "Expected T20 after camera-bump realign, got \(String(describing: hitAfterBump?.label))")
+  print("Camera-bump auto-realign and post-bump T20 scoring passed (drift=\(String(format: "%.2f", realign!.driftPx)) px)")
 #endif

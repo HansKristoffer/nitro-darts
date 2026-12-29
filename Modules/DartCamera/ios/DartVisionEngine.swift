@@ -14,8 +14,20 @@ internal final class DartVisionEngine {
   private(set) var lastDiffPixels: Int = 0
 
   var autoDetectEnabled: Bool = true
+  var autoRealignEnabled: Bool = true
   var motionThreshold: Double = 0.015
   var diffThreshold: Int = 28
+
+  private var pendingStartupRefine: Bool = false
+  private var lastRealignAttemptTime: TimeInterval = 0
+  private let minRealignIntervalSeconds: TimeInterval = 1.5
+  private var pendingRealignEvent: (points: [CalibrationPoint], driftPx: Double)?
+
+  func consumeRealignEvent() -> (points: [CalibrationPoint], driftPx: Double)? {
+    let event = pendingRealignEvent
+    pendingRealignEvent = nil
+    return event
+  }
 
   private var motionGrid: DartMotionGrid?
   private var previousLuma: [UInt8] = []
@@ -57,8 +69,11 @@ internal final class DartVisionEngine {
       refined = src.withBGRA { ptr, stride in
         DartRingCalibration(bgra: ptr, width: src.width, height: src.height, bytesPerRow: stride).refine(h)
       } ?? src.fullResolution().flatMap { DartRingCalibration($0).refine(h) }
+      pendingStartupRefine = false
     } else {
       refined = nil
+      // Defer ring refinement until the first video frame arrives (e.g. restored calibration on launch).
+      pendingStartupRefine = autoRealignEnabled
     }
     applyCalibration(refined ?? h)
     return true
@@ -101,6 +116,8 @@ internal final class DartVisionEngine {
     emptyReference = nil
     previousStable = nil
     lastVisitSnapshot = nil
+    pendingStartupRefine = false
+    lastRealignAttemptTime = 0
     sawMotion = false
     calmSinceTime = 0
     updateStateLabel()
@@ -182,6 +199,16 @@ internal final class DartVisionEngine {
     }
     latestFrame = source
     guard homography != nil else { return (nil, false) }
+
+    // Startup refinement for a calibration restored from storage before frames started arriving.
+    if pendingStartupRefine {
+      pendingStartupRefine = false
+      if autoRealignEnabled {
+        _ = tryAutoRealignOnEmptyBoard(
+          source: source, timestamp: timestamp, maxDriftPx: 80.0, minDriftPx: 0.0, autoArmIfEmpty: true)
+      }
+    }
+
     if maskWidth != source.width || maskHeight != source.height {
       rebuildBoardMask(width: source.width, height: source.height)
     }
@@ -324,7 +351,8 @@ internal final class DartVisionEngine {
         emptyRef: emptyRef,
         prevStable: prevStable,
         changeROI: effectiveChange.roi,
-        grid: grid
+        grid: grid,
+        timestamp: timestamp
       ) {
         sawMotion = false
         calmSinceTime = 0
@@ -342,6 +370,7 @@ internal final class DartVisionEngine {
         markers = []
         markerBounds = []
         lastDiffPixels = 0
+        _ = tryAutoRealignOnEmptyBoard(source: source, timestamp: timestamp, cachedFrame: frame)
         updateStateLabel()
         return (nil, true)
       }
@@ -361,6 +390,11 @@ internal final class DartVisionEngine {
         markerBounds.append(bounds)
         updateStateLabel()
         return (marker, false)
+      }
+
+      // Empty board had large non-dart change (e.g. camera bump or cable sag): try auto-realign!
+      if markers.isEmpty && lastDiffPixels > 350 {
+        _ = tryAutoRealignOnEmptyBoard(source: source, timestamp: timestamp, cachedFrame: frame)
       }
 
       updateStateLabel()
@@ -454,7 +488,8 @@ internal final class DartVisionEngine {
     emptyRef: DartFrameBuffer,
     prevStable: DartFrameBuffer,
     changeROI: DartPixelRect?,
-    grid: DartMotionGrid
+    grid: DartMotionGrid,
+    timestamp: TimeInterval
   ) -> (detected: DartVisionMarker?, boardCleared: Bool)? {
     enum Outcome {
       case cleared
@@ -505,6 +540,7 @@ internal final class DartVisionEngine {
       markers = []
       markerBounds = []
       lastDiffPixels = 0
+      _ = tryAutoRealignOnEmptyBoard(source: source, timestamp: timestamp)
       updateStateLabel()
       return (nil, true)
     case .detected(let marker, let bounds, let shift, let roi):
@@ -521,9 +557,89 @@ internal final class DartVisionEngine {
       updateStateLabel()
       return (marker, false)
     case .none:
+      if markers.isEmpty && lastDiffPixels > 350 {
+        _ = tryAutoRealignOnEmptyBoard(source: source, timestamp: timestamp)
+      }
       updateStateLabel()
       return (nil, false)
     }
+  }
+
+  /// Checks whether the camera drifted slightly on an empty board (e.g. bumped ring or cable sag).
+  /// When >= 28 of 40 coloured scoring beds match tightly and anchor drift is within bounds,
+  /// snaps the homography back onto the wires and refreshes the empty-board reference.
+  @discardableResult
+  private func tryAutoRealignOnEmptyBoard(
+    source: any DartFrameSource,
+    timestamp: TimeInterval,
+    cachedFrame: DartFrameBuffer? = nil,
+    maxDriftPx: Double = 60.0,
+    minDriftPx: Double = 0.6,
+    autoArmIfEmpty: Bool = false
+  ) -> Bool {
+    guard autoRealignEnabled, markers.isEmpty, let currentH = homography else { return false }
+    if timestamp > 0 && lastRealignAttemptTime > 0
+      && timestamp - lastRealignAttemptTime < minRealignIntervalSeconds
+    {
+      return false
+    }
+    lastRealignAttemptTime = timestamp
+
+    let fitted: (homography: DartHomography, matchedBeds: Int)?
+    if let direct = source.withBGRA({ ptr, stride in
+      DartRingCalibration(bgra: ptr, width: source.width, height: source.height, bytesPerRow: stride)
+        .refineWithQuality(currentH)
+    }) {
+      fitted = direct
+    } else if let frame = cachedFrame ?? source.fullResolution() {
+      fitted = DartRingCalibration(frame).refineWithQuality(currentH)
+    } else {
+      fitted = nil
+    }
+
+    guard let result = fitted, result.matchedBeds >= 28 else { return false }
+
+    let driftPx = anchorDriftPixels(
+      from: currentH, to: result.homography, width: source.width, height: source.height)
+    guard driftPx <= maxDriftPx else { return false }
+
+    if driftPx >= minDriftPx {
+      homography = result.homography
+      rebuildBoardMask(width: source.width, height: source.height)
+      if let refreshed = cachedFrame ?? source.fullResolution(), let grid = motionGrid {
+        emptyReference = refreshed
+        previousStable = refreshed
+        grid.sampleLuma(refreshed.luma, into: &emptyLuma)
+        stableLuma = emptyLuma
+        previousLuma = emptyLuma
+        hasPreviousLuma = true
+      }
+      pendingRealignEvent = (points: result.homography.anchorPoints, driftPx: driftPx)
+      updateStateLabel()
+      return true
+    }
+
+    // On startup restore with minimal drift (< minDriftPx) and a clearly empty board (>= 32/40 beds),
+    // automatically capture the initial empty reference so the user can start throwing immediately.
+    if autoArmIfEmpty && emptyReference == nil && result.matchedBeds >= 32 {
+      beginReferenceCapture { _ in }
+    }
+    return false
+  }
+
+  private func anchorDriftPixels(
+    from a: DartHomography,
+    to b: DartHomography,
+    width: Int,
+    height: Int
+  ) -> Double {
+    var maxDist = 0.0
+    for i in 0..<min(a.anchorPoints.count, b.anchorPoints.count) {
+      let dx = (a.anchorPoints[i].normX - b.anchorPoints[i].normX) * Double(width)
+      let dy = (a.anchorPoints[i].normY - b.anchorPoints[i].normY) * Double(height)
+      maxDist = max(maxDist, hypot(dx, dy))
+    }
+    return maxDist
   }
 
   private func computeSearchROI(changeROI: DartPixelRect?, width: Int, height: Int) -> DartPixelRect {

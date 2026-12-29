@@ -15,6 +15,7 @@ export declare class DartCameraView extends View {
   deviceId: string
   running: boolean
   autoDetectEnabled: boolean
+  autoRealignEnabled: boolean
   showOverlay: boolean
   lockCameraControls: boolean
   motionThreshold: number
@@ -32,6 +33,7 @@ export declare class DartCameraView extends View {
 
   onDartDetected?: (hit: DartHitEvent) => void
   onBoardCleared?: () => void
+  onCalibrationUpdated?: (points: CalibrationPoint[], driftPx: number) => void
   onTapPoint?: (normX: number, normY: number) => void
   onDebugStats?: (stats: CameraDebugStats) => void
   onCameraError?: (message: string) => void

@@ -22,6 +22,10 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
     didSet { view.autoDetectEnabled = autoDetectEnabled }
   }
 
+  var autoRealignEnabled: Bool = true {
+    didSet { view.autoRealignEnabled = autoRealignEnabled }
+  }
+
   var showOverlay: Bool = true {
     didSet { view.showOverlay = showOverlay }
   }
@@ -44,6 +48,10 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
 
   var onBoardCleared: (any Callback<(), Void>)? {
     didSet { view.onBoardCleared = onBoardCleared }
+  }
+
+  var onCalibrationUpdated: (any Callback<([CalibrationPoint], Double), Void>)? {
+    didSet { view.onCalibrationUpdated = onCalibrationUpdated }
   }
 
   var onTapPoint: (any Callback<(Double, Double), Void>)? {
