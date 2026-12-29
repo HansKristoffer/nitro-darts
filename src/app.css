@@ -2,21 +2,26 @@
 @source not inline("sticky table");
 
 @theme {
-  --color-background: #0b0d10;
-  --color-foreground: #f2f5f8;
-  --color-surface: #14181e;
-  --color-surface-secondary: #1c222b;
-  --color-border: #28303c;
-  --color-muted: #95a1b2;
-  --color-accent: #22d3ee;
-  --color-accent-soft: #0e2a33;
-  --color-success: #34d399;
-  --color-success-soft: #0d2b22;
-  --color-warning: #fbbf24;
-  --color-warning-soft: #2e240c;
-  --color-danger: #f87171;
-  --color-danger-soft: #311417;
+  --color-background: #100e22;
+  --color-foreground: #fffaee;
+  --color-surface: #1e1b36;
+  --color-surface-secondary: #302b4d;
+  --color-surface-elevated: #473a72;
+  --color-border: #443d65;
+  --color-muted: #bab5d2;
+  --color-gold: #ffdc37;
+  --color-gold-soft: #393152;
+  --color-accent: #63dfff;
+  --color-accent-soft: #193551;
+  --color-success: #44ebbd;
+  --color-success-soft: #113d3d;
+  --color-warning: #ffb657;
+  --color-warning-soft: #41283a;
+  --color-danger: #ff7584;
+  --color-danger-soft: #481f3d;
 
+  --color-arena: #7042e8;
+  --color-lilac: #c1a8ff;
   --font-mono: ui-monospace, Menlo, monospace;
 }
 
@@ -30,11 +35,79 @@
 
 .btn-press {
   transition:
-    transform 100ms ease-out,
-    opacity 100ms ease-out;
+    transform 90ms ease-out,
+    opacity 90ms ease-out;
 }
 
 .btn-press:active {
   transform: scale(0.97);
-  opacity: 0.82;
+  opacity: 0.84;
+}
+
+@font-face {
+  font-family: BarlowDisplay;
+  src: url('./assets/BarlowCondensed-BlackItalic.ttf');
+}
+
+.hero-art {
+  width: 374px;
+}
+
+@layer base {
+  .display-type {
+    color: #fffaee;
+  }
+}
+
+.display-type {
+  font-family: BarlowDisplay;
+  padding-right: 0.1em;
+}
+
+.launch {
+  background-color: #ffdc37;
+  border-bottom: 5px solid #ee9422;
+}
+
+.roster-choice {
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out;
+}
+
+@keyframes score-pop {
+  from {
+    transform: scale(0.9);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .score-pop {
+    animation: score-pop 180ms ease-out;
+  }
+}
+
+@media (min-width: 1350px) {
+  .workspace {
+    padding: 32px 48px;
+    gap: 30px;
+  }
+  .dock {
+    width: 420px;
+  }
+  .hero-art {
+    width: 509px;
+  }
+  .hero {
+    height: 212px;
+  }
+  .roster-choice {
+    min-height: 116px;
+  }
+  .mode-choice {
+    min-height: 160px;
+  }
 }

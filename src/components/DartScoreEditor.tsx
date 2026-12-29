@@ -2,106 +2,154 @@ import { useState } from 'react'
 import { cn, Pressable } from '@hanskristoffer/nitro-kit'
 import { Text, View } from '@nucss/nitro-ui'
 import { ActionButton } from '~/components/ActionButton'
-import type { ScoreMultiplier, VisitDart } from '~/darts/visit'
+import type { EvalDartEntry, ScoreMultiplier } from '~/darts/visit'
 
-const SEGMENTS = [
-  1, 2, 3, 4, 5,
-  6, 7, 8, 9, 10,
-  11, 12, 13, 14, 15,
-  16, 17, 18, 19, 20,
-] as const
+const SEGMENTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] as const
 
 export interface DartScoreEditorProps {
-  dart: VisitDart
+  /** When provided, edits an existing dart (preserving camera ground truth). When omitted, acts as a manual dart entry pad. */
+  dart?: EvalDartEntry | null
+  title?: string
+  subtitle?: string
   onApply: (segment: number, multiplier: ScoreMultiplier) => void
-  onClose: () => void
+  onClose?: () => void
+  compact?: boolean
 }
 
-export function DartScoreEditor({ dart, onApply, onClose }: DartScoreEditorProps) {
+export function DartScoreEditor({
+  dart,
+  title,
+  subtitle,
+  onApply,
+  onClose,
+  compact = false,
+}: DartScoreEditorProps) {
   const [multiplier, setMultiplier] = useState<ScoreMultiplier>(
-    dart.multiplier === 0 ? 1 : dart.multiplier
+    dart ? (dart.multiplier === 0 ? 1 : dart.multiplier) : 1
   )
 
+  const headerTitle =
+    title ??
+    (dart
+      ? `Fix Dart ${dart.slot}${dart.detected ? ` (cam: ${dart.detected.label})` : ''}`
+      : 'Manual Throw Entry')
+
   return (
-    <View className="rounded-xl bg-surface border border-warning p-3 gap-2.5">
-      <View className="flex-row items-center justify-between">
-        <Text className="text-warning text-xs font-semibold">
-          Fix Dart {dart.slot} (detected: {dart.detected.label})
-        </Text>
-        <Pressable onPress={onClose} className="btn-press px-2 py-0.5">
-          <Text className="text-muted text-xs font-semibold">Close</Text>
-        </Pressable>
+    <View
+      className={cn(
+        'flex flex-col rounded-2xl bg-surface border gap-2.5',
+        dart ? 'border-warning' : 'border-border',
+        compact ? 'p-2.5' : 'p-3.5'
+      )}
+    >
+      <View className="flex flex-row items-center justify-between gap-2">
+        <View className="flex flex-col flex-1 gap-0.5">
+          <Text
+            numberOfLines={1}
+            className={cn('text-xs font-bold uppercase', dart ? 'text-warning' : 'text-muted')}
+          >
+            {headerTitle}
+          </Text>
+          {subtitle ? (
+            <Text className="text-muted text-xs">{subtitle}</Text>
+          ) : dart?.detected ? (
+            <Text className="text-muted text-xs">Corrections save a photo of the board.</Text>
+          ) : null}
+        </View>
+        {onClose ? (
+          <Pressable onPress={onClose} className="btn-press rounded-lg bg-surface-secondary px-2.5 py-1">
+            <Text numberOfLines={1} className="text-muted text-xs font-semibold">
+              Close
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {/* Multiplier & special beds */}
-      <View className="flex-row gap-1.5">
-        {([
-          { label: 'S', value: 1 as const },
-          { label: 'D', value: 2 as const },
-          { label: 'T', value: 3 as const },
-        ]).map((opt) => (
+      <View className="flex flex-row gap-1.5">
+        {(
+          [
+            { label: 'Single', short: 'S', value: 1 as const },
+            { label: 'Double', short: 'D', value: 2 as const },
+            { label: 'Treble', short: 'T', value: 3 as const },
+          ] as const
+        ).map((opt) => (
           <Pressable
-            key={opt.label}
+            key={opt.short}
             onPress={() => setMultiplier(opt.value)}
             className={cn(
-              'btn-press flex-1 rounded-lg border py-1.5 items-center',
+              'flex flex-col btn-press flex-1 rounded-xl border h-11 items-center justify-center',
               multiplier === opt.value
-                ? 'bg-accent border-accent'
+                ? opt.value === 3
+                  ? 'bg-gold border-gold'
+                  : opt.value === 2
+                    ? 'bg-success border-success'
+                    : 'bg-accent border-accent'
                 : 'bg-surface-secondary border-border'
             )}
           >
             <Text
+              numberOfLines={1}
               className={cn(
-                'text-xs font-bold font-mono',
+                'text-sm font-bold',
                 multiplier === opt.value ? 'text-background' : 'text-foreground'
               )}
             >
-              {opt.label}
+              {compact ? opt.short : opt.label}
             </Text>
           </Pressable>
         ))}
 
         <Pressable
           onPress={() => onApply(25, 1)}
-          className="btn-press rounded-lg border border-border bg-surface-secondary px-2.5 py-1.5 items-center"
+          className="flex flex-col btn-press rounded-xl border border-success bg-success-soft px-2.5 h-11 items-center justify-center"
         >
-          <Text className="text-foreground text-xs font-semibold font-mono">25</Text>
+          <Text numberOfLines={1} className="text-success text-sm font-bold">
+            25
+          </Text>
         </Pressable>
         <Pressable
           onPress={() => onApply(25, 2)}
-          className="btn-press rounded-lg border border-border bg-surface-secondary px-2.5 py-1.5 items-center"
+          className="flex flex-col btn-press rounded-xl border border-danger bg-danger-soft px-2.5 h-11 items-center justify-center"
         >
-          <Text className="text-foreground text-xs font-semibold font-mono">50</Text>
+          <Text numberOfLines={1} className="text-danger text-sm font-bold">
+            BULL
+          </Text>
         </Pressable>
         <Pressable
           onPress={() => onApply(0, 0)}
-          className="btn-press rounded-lg border border-danger bg-danger-soft px-2.5 py-1.5 items-center"
+          className="flex flex-col btn-press rounded-xl border border-border bg-background px-2.5 h-11 items-center justify-center"
         >
-          <Text className="text-danger text-xs font-semibold font-mono">MISS</Text>
+          <Text numberOfLines={1} className="text-muted text-sm font-bold">
+            MISS
+          </Text>
         </Pressable>
       </View>
 
       {/* 1..20 grid */}
-      <View className="gap-1.5">
+      <View className="flex flex-col gap-1.5">
         {[0, 5, 10, 15].map((rowOffset) => (
-          <View key={rowOffset} className="flex-row gap-1.5">
+          <View key={rowOffset} className="flex flex-row gap-1.5">
             {SEGMENTS.slice(rowOffset, rowOffset + 5).map((seg) => {
-              const selected = dart.segment === seg && dart.multiplier === multiplier
+              const selected = dart ? dart.segment === seg && dart.multiplier === multiplier : false
               return (
                 <Pressable
                   key={seg}
                   onPress={() => onApply(seg, multiplier)}
                   className={cn(
-                    'btn-press flex-1 rounded-lg border py-2 items-center',
+                    'flex flex-col btn-press flex-1 rounded-xl border items-center justify-center',
+                    compact ? 'h-11' : 'h-[54px]',
                     selected
-                      ? 'bg-accent-soft border-accent'
-                      : 'bg-background border-border'
+                      ? 'bg-gold-soft border-gold'
+                      : 'bg-surface-secondary border-surface-secondary'
                   )}
                 >
                   <Text
+                    numberOfLines={1}
                     className={cn(
-                      'text-xs font-bold font-mono',
-                      selected ? 'text-accent' : 'text-foreground'
+                      compact ? 'text-base' : 'text-[25px]',
+                      'display-type',
+                      selected ? 'text-gold' : 'text-foreground'
                     )}
                   >
                     {seg}
@@ -113,13 +161,14 @@ export function DartScoreEditor({ dart, onApply, onClose }: DartScoreEditorProps
         ))}
       </View>
 
-      {dart.corrected ? (
+      {dart?.corrected && dart.detected ? (
         <ActionButton
-          label={`Reset to detected (${dart.detected.label})`}
+          size="sm"
+          label={`Reset to camera (${dart.detected.label})`}
           onPress={() =>
             onApply(
-              Math.round(dart.detected.segment),
-              Math.max(0, Math.min(3, Math.round(dart.detected.multiplier))) as ScoreMultiplier
+              Math.round(dart.detected!.segment),
+              Math.max(0, Math.min(3, Math.round(dart.detected!.multiplier))) as ScoreMultiplier
             )
           }
         />

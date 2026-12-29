@@ -143,3 +143,82 @@ export function buildVisitPhotoPayload(params: {
     metadataJson: JSON.stringify(metadata),
   }
 }
+
+export interface EvalDartEntry {
+  readonly slot: 1 | 2 | 3
+  readonly label: string
+  readonly segment: number
+  readonly multiplier: ScoreMultiplier
+  readonly score: number
+  readonly corrected: boolean
+  readonly detected?: DartHitEvent
+}
+
+export function buildEvalPhotoPayloadFromDarts(params: {
+  darts: readonly EvalDartEntry[]
+  calibration: readonly CalibrationPoint[]
+  cameraName: string
+  resolutionWidth: number
+  resolutionHeight: number
+  gameMode?: string
+  playerName?: string
+  capturedAtIso?: string
+}): { caption: string; metadataJson: string } {
+  const detectedSummary = params.darts
+    .map((d) => `D${d.slot}:${d.detected?.label ?? d.label}`)
+    .join(' ')
+  const finalSummary = params.darts.map((d) => `D${d.slot}:${d.label}`).join(' ')
+  const total = params.darts.reduce((sum, d) => sum + d.score, 0)
+  const corrected = params.darts.some((d) => d.corrected)
+
+  const prefix = params.gameMode ? `NitroDarts (${params.gameMode})` : 'NitroDarts'
+  const caption = corrected
+    ? `${prefix} · Detected [${detectedSummary}] -> Corrected [${finalSummary}] (${total} pts)`
+    : `${prefix} · [${finalSummary}] (${total} pts)`
+
+  const metadata = {
+    schema: 'nitro-darts-visit-v2',
+    capturedAt: params.capturedAtIso ?? new Date().toISOString(),
+    gameMode: params.gameMode ?? null,
+    playerName: params.playerName ?? null,
+    cameraName: params.cameraName,
+    resolution: {
+      width: Math.round(params.resolutionWidth),
+      height: Math.round(params.resolutionHeight),
+    },
+    calibrationAnchors: params.calibration,
+    corrected,
+    totalScore: total,
+    darts: params.darts.map((d) => ({
+      slot: d.slot,
+      corrected: d.corrected,
+      final: {
+        label: d.label,
+        segment: d.segment,
+        multiplier: d.multiplier,
+        score: d.score,
+      },
+      detected: d.detected
+        ? {
+            label: d.detected.label,
+            segment: Math.round(d.detected.segment),
+            multiplier: Math.round(d.detected.multiplier),
+            score: Math.round(d.detected.score),
+            xMm: Number(d.detected.xMm.toFixed(2)),
+            yMm: Number(d.detected.yMm.toFixed(2)),
+            rMm: Number(d.detected.rMm.toFixed(2)),
+            angleDeg: Number(d.detected.angleDeg.toFixed(2)),
+            normX: Number(d.detected.normX.toFixed(5)),
+            normY: Number(d.detected.normY.toFixed(5)),
+            confidence: Number(d.detected.confidence.toFixed(3)),
+            diffPixels: Math.round(d.detected.diffPixels),
+          }
+        : null,
+    })),
+  }
+
+  return {
+    caption,
+    metadataJson: JSON.stringify(metadata),
+  }
+}
