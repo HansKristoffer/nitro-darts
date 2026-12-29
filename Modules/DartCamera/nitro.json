@@ -1,0 +1,22 @@
+{
+  "environment": "bare",
+  "cxxNamespace": [
+    "app",
+    "dartcamera"
+  ],
+  "apple": {
+    "moduleName": "DartCamera"
+  },
+  "android": {
+    "namespace": [
+      "app",
+      "dartcamera"
+    ],
+    "cxxLibName": "DartCamera"
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/.build",
+    "**/.swiftpm"
+  ]
+}

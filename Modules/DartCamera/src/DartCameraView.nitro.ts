@@ -1,0 +1,36 @@
+import { Android, iOS } from 'nitro-core'
+import type { View } from 'nitro-ui-renderer/hybrids'
+import type {
+  CalibrationPoint,
+  CameraDebugStats,
+  DartHitEvent,
+} from './DartCameraTypes'
+
+export * from '#nitro/DartCameraView'
+
+@iOS({ language: 'swift', implementation: { className: 'HybridDartCameraView' } })
+@Android({ language: 'kotlin', implementation: { className: 'HybridDartCameraView' } })
+export declare class DartCameraView extends View {
+  public constructor()
+  deviceId: string
+  running: boolean
+  autoDetectEnabled: boolean
+  showOverlay: boolean
+  lockCameraControls: boolean
+  motionThreshold: number
+  diffThreshold: number
+
+  setCalibrationPoints(points: CalibrationPoint[]): boolean
+  autoCalibrateBoard(): Promise<CalibrationPoint[]>
+  clearCalibration(): void
+  captureReference(): Promise<boolean>
+  detectNow(): Promise<boolean>
+  resetVisit(): void
+  scoreNormalizedPoint(normX: number, normY: number): DartHitEvent
+
+  onDartDetected?: (hit: DartHitEvent) => void
+  onBoardCleared?: () => void
+  onTapPoint?: (normX: number, normY: number) => void
+  onDebugStats?: (stats: CameraDebugStats) => void
+  onCameraError?: (message: string) => void
+}

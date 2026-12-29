@@ -1,0 +1,14 @@
+{
+  "name": "NitroDarts",
+  "layoutEngine": "@nucss/nitro-ui/layout",
+  "bundler": {
+    "plugins": [
+      "@nucss/tailwind/bundler"
+    ]
+  },
+  "modules": [
+    "node_modules/@nucss/nitro-ui",
+    "node_modules/@hanskristoffer/nitro-device",
+    "node_modules/@hanskristoffer/nitro-ui"
+  ]
+}

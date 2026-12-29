@@ -1,0 +1,147 @@
+internal import Foundation
+
+internal struct DartHomography: Sendable {
+  /// Standard 4 orthogonal outer-double wire intersections (radius = 170 mm):
+  /// 1) 5|20 (-99 deg), 2) 13|6 (-9 deg), 3) 17|3 (+81 deg), 4) 8|11 (+171 deg)
+  static let canonicalWirePointsMm: [(Double, Double)] = {
+    let radius = 170.0
+    let anglesDeg = [-99.0, -9.0, 81.0, 171.0]
+    return anglesDeg.map { deg in
+      let rad = deg * Double.pi / 180.0
+      return (radius * cos(rad), radius * sin(rad))
+    }
+  }()
+
+  /// Row-major 3x3 matrix mapping normalized image (x, y, 1) -> board (xMm, yMm, w)
+  let normToMm: [Double]
+  /// Row-major 3x3 matrix mapping board (xMm, yMm, 1) -> normalized image (x, y, w)
+  let mmToNorm: [Double]
+  /// The 4 normalized calibration anchor points
+  let anchorPoints: [CalibrationPoint]
+
+  init?(calibrationPoints: [CalibrationPoint]) {
+    guard calibrationPoints.count == 4 else { return nil }
+    let src = calibrationPoints.map { ($0.normX, $0.normY) }
+    let dst = Self.canonicalWirePointsMm
+    guard
+      let forward = Self.solveHomography(from: src, to: dst),
+      let inverse = Self.invert3x3(forward)
+    else {
+      return nil
+    }
+    self.normToMm = forward
+    self.mmToNorm = inverse
+    self.anchorPoints = calibrationPoints
+  }
+
+  func normToBoard(normX: Double, normY: Double) -> (xMm: Double, yMm: Double)? {
+    let m = normToMm
+    let w = m[6] * normX + m[7] * normY + m[8]
+    guard abs(w) > 1e-9 else { return nil }
+    let x = (m[0] * normX + m[1] * normY + m[2]) / w
+    let y = (m[3] * normX + m[4] * normY + m[5]) / w
+    guard x.isFinite && y.isFinite else { return nil }
+    return (x, y)
+  }
+
+  func boardToNorm(xMm: Double, yMm: Double) -> (normX: Double, normY: Double)? {
+    let m = mmToNorm
+    let w = m[6] * xMm + m[7] * yMm + m[8]
+    guard abs(w) > 1e-9 else { return nil }
+    let x = (m[0] * xMm + m[1] * yMm + m[2]) / w
+    let y = (m[3] * xMm + m[4] * yMm + m[5]) / w
+    guard x.isFinite && y.isFinite else { return nil }
+    return (x, y)
+  }
+
+  /// Direction in normalized video coordinates pointing toward the top of the board (D20),
+  /// where the single top-ring camera is mounted.
+  func topBoardDirectionNorm() -> (dx: Double, dy: Double) {
+    guard
+      let top = boardToNorm(xMm: 0.0, yMm: -170.0),
+      let bottom = boardToNorm(xMm: 0.0, yMm: 170.0)
+    else {
+      return (0.0, -1.0)
+    }
+    let dx = top.normX - bottom.normX
+    let dy = top.normY - bottom.normY
+    let len = hypot(dx, dy)
+    guard len > 1e-6 else { return (0.0, -1.0) }
+    return (dx / len, dy / len)
+  }
+
+  private static func solveHomography(
+    from src: [(Double, Double)],
+    to dst: [(Double, Double)]
+  ) -> [Double]? {
+    var a = Array(repeating: Array(repeating: 0.0, count: 9), count: 8)
+    for i in 0..<4 {
+      let (x, y) = src[i]
+      let (u, v) = dst[i]
+      let r1 = i * 2
+      a[r1] = [x, y, 1, 0, 0, 0, -u * x, -u * y, u]
+      a[r1 + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y, v]
+    }
+
+    // Gaussian elimination with partial pivoting on 8x9 augmented matrix
+    for col in 0..<8 {
+      var pivotRow = col
+      var maxVal = abs(a[col][col])
+      for row in (col + 1)..<8 {
+        let v = abs(a[row][col])
+        if v > maxVal {
+          maxVal = v
+          pivotRow = row
+        }
+      }
+      guard maxVal > 1e-12 else { return nil }
+      if pivotRow != col {
+        a.swapAt(col, pivotRow)
+      }
+      let pivot = a[col][col]
+      for c in col..<9 {
+        a[col][c] /= pivot
+      }
+      for row in 0..<8 where row != col {
+        let factor = a[row][col]
+        if abs(factor) > 1e-15 {
+          for c in col..<9 {
+            a[row][c] -= factor * a[col][c]
+          }
+        }
+      }
+    }
+
+    return [
+      a[0][8], a[1][8], a[2][8],
+      a[3][8], a[4][8], a[5][8],
+      a[6][8], a[7][8], 1.0,
+    ]
+  }
+
+  private static func invert3x3(_ m: [Double]) -> [Double]? {
+    let a = m[0], b = m[1], c = m[2]
+    let d = m[3], e = m[4], f = m[5]
+    let g = m[6], h = m[7], i = m[8]
+
+    let c00 = e * i - f * h
+    let c01 = -(d * i - f * g)
+    let c02 = d * h - e * g
+    let c10 = -(b * i - c * h)
+    let c11 = a * i - c * g
+    let c12 = -(a * h - b * g)
+    let c20 = b * f - c * e
+    let c21 = -(a * f - c * d)
+    let c22 = a * e - b * d
+
+    let det = a * c00 + b * c01 + c * c02
+    guard abs(det) > 1e-12 else { return nil }
+    let invDet = 1.0 / det
+
+    return [
+      c00 * invDet, c10 * invDet, c20 * invDet,
+      c01 * invDet, c11 * invDet, c21 * invDet,
+      c02 * invDet, c12 * invDet, c22 * invDet,
+    ]
+  }
+}
