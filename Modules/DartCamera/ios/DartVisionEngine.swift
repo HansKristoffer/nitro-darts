@@ -4,7 +4,7 @@ internal final class DartVisionEngine {
   private(set) var homography: DartHomography?
   private(set) var emptyReference: DartFrameBuffer?
   private(set) var previousStable: DartFrameBuffer?
-  private(set) var latestFrame: DartFrameBuffer?
+  private(set) var latestFrame: (any DartFrameSource)?
   private(set) var markers: [DartVisionMarker] = []
   private(set) var detectorState: String = "needs_calibration"
   private(set) var lastMotionScore: Double = 0
@@ -14,6 +14,8 @@ internal final class DartVisionEngine {
   var motionThreshold: Double = 0.015
   var diffThreshold: Int = 28
 
+  private var motionGrid: DartMotionGrid?
+  private var previousLuma: [UInt8]?
   private var boardMask: [Bool] = []
   private var maskWidth: Int = 0
   private var maskHeight: Int = 0
@@ -33,7 +35,7 @@ internal final class DartVisionEngine {
     guard let h = DartHomography(calibrationPoints: points) else {
       return false
     }
-    let refined = latestFrame.flatMap { DartRingCalibration($0).refine(h) }
+    let refined = latestFrame?.fullResolution().flatMap { DartRingCalibration($0).refine(h) }
     applyCalibration(refined ?? h)
     return true
   }
@@ -57,6 +59,9 @@ internal final class DartVisionEngine {
     pendingReferenceCompletion = nil
     referenceAccumRgb = []
     homography = nil
+    motionGrid = nil
+    previousLuma = nil
+    lastMotionScore = 0
     boardMask = []
     maskWidth = 0
     maskHeight = 0
@@ -125,21 +130,22 @@ internal final class DartVisionEngine {
   /// Processes a new video frame on the capture queue.
   /// Returns an optional detected dart marker or boardCleared flag.
   func processFrame(
-    _ frame: DartFrameBuffer,
+    _ source: any DartFrameSource,
     timestamp: TimeInterval
   ) -> (detected: DartVisionMarker?, boardCleared: Bool) {
-    let previous = latestFrame
-    if let previous, previous.width != frame.width || previous.height != frame.height {
+    if let previous = latestFrame, previous.width != source.width || previous.height != source.height {
       clearCalibration()
     }
-    latestFrame = frame
-
-    if homography != nil && (maskWidth != frame.width || maskHeight != frame.height) {
-      rebuildBoardMask(width: frame.width, height: frame.height)
+    latestFrame = source
+    guard homography != nil else { return (nil, false) }
+    if maskWidth != source.width || maskHeight != source.height {
+      rebuildBoardMask(width: source.width, height: source.height)
     }
+    guard let grid = motionGrid else { return (nil, false) }
 
-    // 1. If capturing empty board reference, average N frames
+    // Only the explicit reference capture needs consecutive full frames.
     if let completion = pendingReferenceCompletion {
+      guard let frame = source.fullResolution() else { return (nil, false) }
       if referenceAccumRgb.count != frame.rgb.count {
         referenceAccumRgb = [UInt16](repeating: 0, count: frame.rgb.count)
         referenceAccumCount = 0
@@ -164,6 +170,7 @@ internal final class DartVisionEngine {
         referenceAccumRgb = []
         emptyReference = ref
         previousStable = ref
+        previousLuma = frame.motionLuma(grid)
         markers = []
         pendingReferenceCompletion = nil
         sawMotion = false
@@ -173,14 +180,14 @@ internal final class DartVisionEngine {
       return (nil, false)
     }
 
-    // 2. Compute frame-to-frame motion inside board region
-    let motion = computeMotionScore(current: frame, previous: previous)
+    guard let emptyRef = emptyReference, let prevStable = previousStable,
+      let samples = source.motionLuma(grid)
+    else { return (nil, false) }
+    let previous = previousLuma
+    previousLuma = samples
+    guard let previous else { return (nil, false) }
+    let motion = grid.motion(samples, from: previous)
     lastMotionScore = motion.global
-
-    guard homography != nil, let emptyRef = emptyReference, let prevStable = previousStable else {
-      updateStateLabel()
-      return (nil, false)
-    }
 
     guard autoDetectEnabled else {
       sawMotion = false
@@ -207,7 +214,19 @@ internal final class DartVisionEngine {
         return (nil, false)
       }
 
-      // Scene settled after motion!
+      // A hand or a brief shake can leave the board unchanged. Check the
+      // settled samples against the last accepted board before decoding RGB.
+      guard let stable = prevStable.motionLuma(grid) else { return (nil, false) }
+      let change = grid.motion(samples, from: stable)
+      if change.local < 0.03 && change.global < motionThreshold {
+        sawMotion = false
+        calmSinceTime = 0
+        lastDiffPixels = 0
+        updateStateLabel()
+        return (nil, false)
+      }
+      // If the buffer is temporarily unavailable, retry on the next calm frame.
+      guard let frame = source.fullResolution() else { return (nil, false) }
       sawMotion = false
       calmSinceTime = 0
 
@@ -240,8 +259,8 @@ internal final class DartVisionEngine {
   func detectNow() -> DartVisionMarker? {
     guard
       homography != nil, pendingReferenceCompletion == nil,
-      let frame = latestFrame,
-      let baseline = previousStable
+      let baseline = previousStable,
+      let frame = latestFrame?.fullResolution()
     else {
       return nil
     }
@@ -257,7 +276,9 @@ internal final class DartVisionEngine {
   }
 
   func autoCalibrateFromLatestFrame() -> [CalibrationPoint]? {
-    guard let frame = latestFrame, let h = DartRingCalibration(frame).automatic() else { return nil }
+    guard let frame = latestFrame?.fullResolution(), let h = DartRingCalibration(frame).automatic() else {
+      return nil
+    }
     applyCalibration(h)
     return h.anchorPoints
   }
@@ -298,38 +319,11 @@ internal final class DartVisionEngine {
         }
       }
     }
+    motionGrid = DartMotionGrid(width: width, height: height, mask: mask)
     boardMask = mask
     maskWidth = width
     maskHeight = height
     maskPixelCount = max(1, count)
-  }
-
-  // At the far double a whole dart can occupy less than 1% of the board.
-  // Check small local windows too, and skip pixels only in this motion pass.
-  private func computeMotionScore(current: DartFrameBuffer, previous: DartFrameBuffer?)
-    -> (global: Double, local: Double)
-  {
-    guard let prev = previous, prev.width == current.width, prev.height == current.height,
-      !boardMask.isEmpty
-    else { return (0, 0) }
-    let step = max(1, current.width / 480)
-    let tile = 10 * step
-    let across = (current.width + tile - 1) / tile
-    var counts = [Int](repeating: 0, count: across * ((current.height + tile - 1) / tile))
-    var moved = 0
-    var total = 0
-    for y in stride(from: 0, to: current.height, by: step) {
-      for x in stride(from: 0, to: current.width, by: step) {
-        let i = y * current.width + x
-        if !boardMask[i] { continue }
-        total += 1
-        if abs(Int(current.luma[i]) - Int(prev.luma[i])) > 18 {
-          moved += 1
-          counts[(y / tile) * across + x / tile] += 1
-        }
-      }
-    }
-    return (Double(moved) / Double(max(1, total)), Double(counts.max() ?? 0) / 100)
   }
 
   // Judge removal on pixels that previously belonged to darts. Background

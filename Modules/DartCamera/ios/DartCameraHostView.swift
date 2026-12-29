@@ -444,7 +444,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       fpsWindowStart = now
     }
 
-    guard let frame = DartFrameBuffer(pixelBuffer: pixelBuffer) else { return }
+    guard let frame = DartCameraFrame(pixelBuffer) else { return }
     let wasCalibrated = engine.homography != nil
     let result = engine.processFrame(frame, timestamp: now)
     if wasCalibrated && engine.homography == nil { refreshOverlayOnMain() }

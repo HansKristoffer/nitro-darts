@@ -253,4 +253,73 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
   live.resetCamera()
   precondition(live.homography == nil && live.emptyReference == nil && live.latestFrame == nil)
   print("Calibration, automatic visit, removal, no-dart and reset checks passed")
+
+  // Match a camera's packed BGRA rows, including padding. Count expensive
+  // conversions directly so idle work cannot regress behind a passing score.
+  final class CameraFixture: DartFrameSource {
+    let width: Int
+    let height: Int
+    let stride: Int
+    let bytes: [UInt8]
+    var conversions = 0
+
+    init(_ frame: DartFrameBuffer) {
+      width = frame.width
+      height = frame.height
+      stride = width * 4 + 16
+      var packed = [UInt8](repeating: 255, count: stride * height)
+      for y in 0..<height {
+        for x in 0..<width {
+          let i = (y * width + x) * 3
+          let p = y * stride + x * 4
+          packed[p] = frame.rgb[i + 2]
+          packed[p + 1] = frame.rgb[i + 1]
+          packed[p + 2] = frame.rgb[i]
+        }
+      }
+      bytes = packed
+    }
+
+    func motionLuma(_ grid: DartMotionGrid) -> [UInt8]? {
+      bytes.withUnsafeBufferPointer { grid.sampleBGRA($0.baseAddress!, bytesPerRow: stride) }
+    }
+
+    func fullResolution() -> DartFrameBuffer? {
+      conversions += 1
+      return bytes.withUnsafeBufferPointer {
+        DartFrameBuffer(width: width, height: height, bgra: $0.baseAddress!, bytesPerRow: stride)
+      }
+    }
+  }
+
+  let camera = DartVisionEngine()
+  let bare = CameraFixture(ref)
+  let hand = CameraFixture(frame(obstruction))
+  var single = empty
+  drawDart(&single, tip: project(0, 166), slope: 0.02, length: 170)
+  let landed = CameraFixture(frame(single))
+  _ = camera.processFrame(bare, timestamp: 0)
+  precondition(bare.conversions == 0)
+  precondition(camera.autoCalibrateFromLatestFrame() != nil && bare.conversions == 1)
+  camera.beginReferenceCapture { precondition($0) }
+  for i in 1...8 { _ = camera.processFrame(bare, timestamp: Double(i) / 30) }
+  precondition(bare.conversions == 9 && camera.emptyReference?.rgb == ref.rgb)
+  for i in 1...60 { _ = camera.processFrame(bare, timestamp: 1 + Double(i) / 30) }
+  _ = camera.processFrame(hand, timestamp: 4)
+  precondition(camera.detectorState == "motion")
+  for t in [4.1, 4.2, 4.6] { _ = camera.processFrame(bare, timestamp: t) }
+  precondition(camera.detectorState == "armed" && bare.conversions == 9 && hand.conversions == 0)
+  for t in [5.0, 5.1, 5.3] { _ = camera.processFrame(landed, timestamp: t) }
+  precondition(camera.detectorState == "settling" && landed.conversions == 0)
+  let result = camera.processFrame(landed, timestamp: 5.5)
+  precondition(result.detected?.hit.label == "D3")
+  for i in 1...30 { _ = camera.processFrame(landed, timestamp: 6 + Double(i) / 30) }
+  precondition(landed.conversions == 1)
+  for t in [8.0, 8.1] { _ = camera.processFrame(bare, timestamp: t) }
+  precondition(camera.processFrame(bare, timestamp: 8.5).boardCleared && bare.conversions == 10)
+  camera.autoDetectEnabled = false
+  _ = camera.processFrame(landed, timestamp: 9)
+  precondition(landed.conversions == 1 && camera.detectNow()?.hit.label == "D3")
+  precondition(landed.conversions == 2)
+  print("Idle, transient motion, settled capture, removal and paused manual capture passed")
 #endif

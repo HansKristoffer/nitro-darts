@@ -14,6 +14,12 @@ This first version is a **camera & scoring debug workbench** so we can verify re
   - Native `CAShapeLayer` wire-grid + dart-tip overlay rendered directly over `AVCaptureVideoPreviewLayer`
   - Swift perspective calibration using double and treble colours, local motion detection, eight-frame empty-board averaging, exposure compensation and full-resolution tip detection. The detector fits a line through narrow sections of the shaft and follows the steel point toward the board.
 
+### When full-resolution analysis runs
+
+The preview stays at camera resolution. On a 1080p feed, motion detection reads brightness directly from the camera buffer on a 480×270 grid, skipping points outside the board and surround. After 350 ms of calm, the detector checks whether the board still differs from its last accepted state. A brief obstruction that leaves the board unchanged skips full-resolution analysis.
+
+A lasting change triggers one full-resolution frame to locate the steel point or confirm removal. Calibration, empty-board reference capture and **Detect Now** can also request full resolution. The replay checks how many full frames each path converts.
+
 ## Running on an iPad
 
 1. Install dependencies & prepare Nitro bindings:
