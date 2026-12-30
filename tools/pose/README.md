@@ -45,6 +45,28 @@ LABEL=/path/to/session/dart-1/throw.labels.json
 
 The trainer uses approved after-images and landmarks. Before-images and motion previews are supporting evidence for review. Training is offline. Compare a candidate with the same held-out sessions before replacing `Modules/DartCamera/Resources/BrioPose.json`. Run both vision replay modes, rebuild the iOS app, and verify on the mounted Brio.
 
+When collection is enabled, **Capture Empty Board** also preserves the state just before replacing an existing reference. An `issue-…` folder contains the previous empty board, the last accepted frame, the current frame and `diagnostic.json` with calibration, detector state and visible tracks. These captures help investigate missed darts and visits stuck waiting for removal. They share the collector's queue and 512 MiB limit, remain local, and are not landmark-training labels. The initial reference capture creates no diagnostic. Keep the board physically empty when capturing its replacement; saving diagnostics does not verify that it is empty.
+
+For a comparison against the currently bundled weights, preserve a baseline copy outside the checkout and pass it to the trainer:
+
+```sh
+"$PY" tools/pose/train.py /path/to/dataset /tmp/BrioPose.json \
+  --holdout SESSION_FOLDER_NAME --baseline /path/to/BrioPose.baseline.json \
+  --report /tmp/pose-comparison.json
+```
+
+The baseline and candidate are evaluated on identical proposals. Held-out images use their original exposure; proposal origins, lengths and angles still vary. The JSON report includes mean landmark errors, entry-point p90 error and the fraction passing the Swift reader's landmark-order and offset checks. It does not account for ROI clipping. Twenty proposals of one annotated dart remain one real example, not twenty independent throws.
+
+## First recorded-session update
+
+The bundled weights were retrained on 2026-12-30 using 20 manually reviewed full-resolution throws, 1,500 augmented proposals and 6,000 generated strips. Fifteen later throws were reserved for evaluation, with detections 51–59 excluded between the training and evaluation blocks. All recordings came from one camera session, so this is a chronological holdout rather than an independent session. Original data, correction metadata, reviewed labels and download checksums remain outside the repository in `~/Documents/NitroDarts-data/2026-12-30`.
+
+On 300 perturbed proposals of the 15 reserved throws, entry-point error fell from 3.06% to 2.50% of shaft length relative to the preceding bundled model. Synthetic entry error increased from 2.00% to 2.22%. Native Swift predictions matched the exported Python weights within 0.00006 pixels. Both vision replay modes passed their 244 scoring cases and visit regressions.
+
+The model still supplies landmarks and a barrel veto; it does not directly move the scored tip. These results establish a landmark improvement on this recording, not an improvement in game scoring accuracy. Replaying three older paired Brio photo sets produced identical scores with both models, including an existing duplicate S9 on IMG_0031. See [the validation record](reports/2026-12-30.md).
+
 ## Temporal behavior
 
 While auto-detection is armed, the camera retains two seconds of sampled board luminance, capped at 64 frames, plus short-lived full-resolution views of quiet intervals between impacts. It never keeps a queue of camera pixel buffers. The detector checks the oldest interrupted view first, requires its changed shaft pixels to persist across recent frames and then scores the remaining change. It discards stale evidence on a camera, calibration or visit reset. Fully simultaneous arrivals and darts occluded throughout the entire buffer may still need manual correction.
+
+The fast motion trigger uses luminance. Once a second while calm, a sampled RGB comparison can also trigger analysis of a persistent colour change, including removal of a dart whose brightness matches the board. It compensates for exposure and small translations, waits for settling, and leaves the empty reference intact. Both classical and ML proposals are associated with still-present shafts before scoring, including proposals on an existing barrel. Visibly separate nearby shafts remain eligible.

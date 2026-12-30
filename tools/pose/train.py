@@ -14,13 +14,14 @@ t = np.arange(-8, 72)[:, None] / 56
 u = np.array([-4, -2, -1, 0, 1, 2, 4])[None, :] / 64
 
 
-def sample(image, origin, axis):
+def sample(image, origin, axis, augment=True):
     p = origin + t[..., None]*axis + u[..., None]*np.array([-axis[1], axis[0]])
     x, y = np.floor(p).astype(int).transpose(2, 0, 1)
     rgb = image[y.clip(0, len(image)-1), x.clip(0, image.shape[1]-1)].astype(float)
     # Exposure, WB and sensor noise augmentation
-    rgb *= rng.uniform(.72, 1.25) * rng.uniform(.92, 1.08, 3)
-    rgb += rng.normal(0, 4, rgb.shape) + rng.uniform(-12, 12)
+    if augment:
+        rgb *= rng.uniform(.72, 1.25) * rng.uniform(.92, 1.08, 3)
+        rgb += rng.normal(0, 4, rgb.shape) + rng.uniform(-12, 12)
     return rgb.clip(0, 255)
 
 
@@ -65,11 +66,11 @@ def features(rgb):
     return np.column_stack((luma-128, green)).flatten()/128
 
 
-def supervised(rows, copies):
+def supervised(rows, copies, augment=True):
     for image, points in rows:
         for _ in range(copies):
             start, ray, target = proposal(points)
-            yield features(sample(image, start, ray)), target
+            yield features(sample(image, start, ray, augment=augment)), target
 
 
 def generated(backgrounds, count):
@@ -83,12 +84,37 @@ def arrays(rows):
     return np.asarray(x, np.float32), np.asarray(y, np.float32)
 
 
-def evaluate(name, rows, model, prior):
+def predict_exported(model, inputs):
+    values = inputs
+    for index, layer in enumerate(model['layers']):
+        weights = np.asarray(layer)
+        values = values @ weights[:, :-1].T + weights[:, -1]
+        if index < len(model['layers']) - 1:
+            values = np.maximum(0, values)
+    return values / 10 + np.asarray(model['prior'])
+
+
+def evaluate(name, rows, model, prior, baseline=None):
     x, y = arrays(rows)
     pred = model.predict(x)/10 + prior
     print(name, len(x), 'proposals, mean absolute error (% of shaft length)')
-    for label, estimate in [('constant prior', prior), ('model', pred)]:
-        print(label, np.round(100*np.abs(estimate-y).mean(axis=0), 2))
+    estimates = [('constant prior', prior), ('model', pred)]
+    if baseline is not None:
+        estimates.append(('bundled baseline', predict_exported(baseline, x)))
+    report = {}
+    for label, estimate in estimates:
+        errors = 100*np.abs(estimate-y)
+        report[label] = {'maePercent': errors.mean(axis=0).tolist(),
+                         'entryP90Percent': float(np.percentile(errors[:, 0], 90))}
+        positions = np.broadcast_to(estimate, y.shape)
+        accepted = ((np.abs(positions[:, 0]) <= .10)
+                    & (positions[:, 1] > positions[:, 0] + .04)
+                    & (positions[:, 2] > positions[:, 1] + .15)
+                    & (positions[:, 3] > positions[:, 2] + .10)
+                    & (positions[:, 3] < 1.26))
+        report[label]['orderedPoseRate'] = float(accepted.mean())
+        print(label, np.round(errors.mean(axis=0), 2))
+    return {'proposals': len(x), 'metrics': report}
 
 
 def main():
@@ -96,7 +122,10 @@ def main():
     parser.add_argument('dataset', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--holdout', help='Entire session to exclude from training, including backgrounds')
+    parser.add_argument('--baseline', type=Path, help='Existing exported model to evaluate on identical proposals')
+    parser.add_argument('--report', type=Path, help='Write evaluation metrics as JSON')
     args = parser.parse_args()
+    baseline = json.loads(args.baseline.read_text()) if args.baseline else None
     train, test, backgrounds, sessions = [], [], [], set()
     for path in sorted(args.dataset.rglob('*.labels.json')):
         meta = json.loads(path.read_text())
@@ -120,9 +149,10 @@ def main():
     model = MLPRegressor(hidden_layer_sizes=(48, 24), max_iter=160, random_state=42,
                          early_stopping=True, batch_size=128, alpha=.05)
     model.fit(x, (y-prior)*10)
-    evaluate('New synthetic examples on training backgrounds', generated(backgrounds, 512), model, prior)
+    report = {'trainingDarts': len(train), 'trainingSessions': len(sessions), 'heldOutDarts': len(test)}
+    report['synthetic'] = evaluate('New synthetic examples on training backgrounds', generated(backgrounds, 512), model, prior, baseline)
     if test:
-        evaluate('Held-out session', supervised(test, 20), model, prior)
+        report['heldOut'] = evaluate('Held-out session, original exposure', supervised(test, 20, augment=False), model, prior, baseline)
     else:
         print('No independent real validation session.')
     # Output-major row weights, bias last. The app performs two ReLUs then
@@ -131,6 +161,8 @@ def main():
               for w, b in zip(model.coefs_, model.intercepts_)]
     args.output.write_text(json.dumps(dict(version=1, prior=prior.tolist(), layers=layers),
                                       separators=(',', ':'), allow_nan=False))
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == '__main__':

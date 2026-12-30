@@ -16,6 +16,7 @@ internal final class DartVisionEngine {
   static let dartsPerVisit = 3
 
   var onTrainingExample: ((DartTrainingExample) -> Void)?
+  var onTrainingDiagnostic: ((DartTrainingDiagnostic) -> Void)?
   var poseModel: DartPoseModel?
   private(set) var history = DartFrameHistory()
   var mlTipDetector: (any DartMLTipDetecting)?
@@ -95,6 +96,7 @@ internal final class DartVisionEngine {
   private var sawMotion: Bool = false
   private var calmSinceTime: TimeInterval = 0
   private var lastIdleChangeCheckTime: TimeInterval = 0
+  private var lastColorCheckTime: TimeInterval = 0
   private var idleCooldownUntil: TimeInterval = 0
   private var lastRejectedIdleLocal: Double = 0
   private var nextDartId: Int = 1
@@ -177,12 +179,23 @@ internal final class DartVisionEngine {
     sawMotion = false
     calmSinceTime = 0
     lastIdleChangeCheckTime = 0
+    lastColorCheckTime = 0
     idleCooldownUntil = 0
     lastRejectedIdleLocal = 0
     updateStateLabel()
   }
 
   func beginReferenceCapture(completion: @escaping (Bool) -> Void) {
+    if let onTrainingDiagnostic, let emptyReference, let previousStable,
+      let homography, let current = latestFrame?.fullResolution()
+    {
+      onTrainingDiagnostic(DartTrainingDiagnostic(state: detectorState,
+        settings: ["motionThreshold": motionThreshold, "diffThreshold": Double(diffThreshold),
+          "autoDetect": autoDetectEnabled ? 1 : 0, "autoRealign": autoRealignEnabled ? 1 : 0,
+          "drainingVisit": drainingVisit ? 1 : 0],
+        motion: lastMotionScore, diffPixels: lastDiffPixels, markers: markers, present: markerPresent,
+        anchors: homography.anchorPoints, empty: emptyReference, before: previousStable, current: current))
+    }
     history = DartFrameHistory()
     pendingReferenceCompletion?(false)
     guard homography != nil else {
@@ -202,6 +215,7 @@ internal final class DartVisionEngine {
     sawMotion = false
     calmSinceTime = 0
     lastIdleChangeCheckTime = 0
+    lastColorCheckTime = 0
     idleCooldownUntil = 0
     lastRejectedIdleLocal = 0
     tracks.removeAll()
@@ -234,6 +248,7 @@ internal final class DartVisionEngine {
     sawMotion = false
     calmSinceTime = 0
     lastIdleChangeCheckTime = 0
+    lastColorCheckTime = 0
     idleCooldownUntil = 0
     lastRejectedIdleLocal = 0
     updateStateLabel()
@@ -456,6 +471,20 @@ internal final class DartVisionEngine {
         detectorState = "settling"
         return (nil, false)
       }
+
+      // Luminance alone can miss a persistent coloured shaft or its removal.
+      // Audit RGB samples at most once a second, without decoding a camera frame.
+      if pastCooldown && timestamp - lastColorCheckTime >= 1 {
+        lastColorCheckTime = timestamp
+        if let color = sampledColorChange(source: source, baseline: prevStable, grid: grid),
+          color.local >= 0.06 || color.global >= motionThreshold
+        {
+          sawMotion = true
+          calmSinceTime = timestamp
+          detectorState = "settling"
+          return (nil, false)
+        }
+      }
     }
 
     if sawMotion {
@@ -484,7 +513,15 @@ internal final class DartVisionEngine {
         abs(coarseShift) <= 4
         ? grid.motion(previousLuma, from: stableLuma, shift: 0, tileCounts: &tileCounts, computeROI: true)
         : change
-      let effectiveChange = rawChange.local >= change.local ? rawChange : change
+      var effectiveChange = rawChange.local >= change.local ? rawChange : change
+
+      // Reconfirm the colour evidence after settling. A transient colour flash
+      // must disappear here just like a transient hand in the luminance path.
+      if effectiveChange.local < 0.03 && effectiveChange.global < motionThreshold,
+        let color = sampledColorChange(source: source, baseline: prevStable, grid: grid)
+      {
+        effectiveChange = color
+      }
 
       if effectiveChange.local < 0.03 && effectiveChange.global < motionThreshold {
         history.finishMotion()
@@ -778,6 +815,60 @@ internal final class DartVisionEngine {
   }
 
   // MARK: - Private helpers
+
+  private func sampledColorChange(
+    source: any DartFrameSource, baseline: DartFrameBuffer, grid: DartMotionGrid
+  ) -> (global: Double, local: Double, roi: DartPixelRect?)? {
+    func measure(_ transform: DartColorTransform, _ shift: (dx: Int, dy: Int),
+                 pixel: (Int, Int) -> (Int, Int, Int)) -> (Double, Double, DartPixelRect?) {
+      var counts = [Int](repeating: 0, count: grid.tileCount)
+      var changed = 0, peak = 0
+      var minX = source.width, minY = source.height, maxX = -1, maxY = -1
+      baseline.rgb.withUnsafeBufferPointer { reference in
+        guard let bytes = reference.baseAddress else { return }
+        for i in grid.pixelIndices.indices {
+          let x = Int(grid.xs[i]), y = Int(grid.ys[i])
+          let bx = x - shift.dx, by = y - shift.dy
+          guard bx >= 0, bx < source.width, by >= 0, by < source.height else { continue }
+          let p = (by * source.width + bx) * 3
+          let (r, g, b) = pixel(x, y)
+          guard transform.diffExceeded(curR: r, curG: g, curB: b,
+            baseR: Int(bytes[p]), baseG: Int(bytes[p + 1]), baseB: Int(bytes[p + 2]),
+            threshold: diffThreshold) else { continue }
+          changed += 1
+          let tile = Int(grid.tiles[i])
+          counts[tile] += 1
+          peak = max(peak, counts[tile])
+          minX = min(minX, x); minY = min(minY, y)
+          maxX = max(maxX, x); maxY = max(maxY, y)
+        }
+      }
+      let roi = maxX >= minX && maxY >= minY
+        ? DartPixelRect(minX: minX, minY: minY,
+            maxX: min(source.width, maxX + grid.step), maxY: min(source.height, maxY + grid.step))
+        : nil
+      return (Double(changed) / Double(max(1, grid.sampleCount)), Double(peak) / 100, roi)
+    }
+    if let direct = source.withBGRA({ ptr, stride in
+      let transform = DartFrameBuffer.colorTransformBGRA(ptr, width: source.width,
+        height: source.height, bytesPerRow: stride, from: baseline)
+      let shift = DartFrameBuffer.estimateShiftBGRA(ptr, width: source.width, height: source.height,
+        bytesPerRow: stride, from: baseline, grid: grid, lumaShift: transform.lumaShift)
+      return measure(transform, shift) { x, y in
+        let p = y * stride + x * 4
+        return (Int(ptr[p + 2]), Int(ptr[p + 1]), Int(ptr[p]))
+      }
+    }) { return direct }
+    // Replay frames already own RGB. Don't allocate a full-resolution image
+    // from a lazy source merely to audit an otherwise idle camera.
+    guard let frame = source as? DartFrameBuffer else { return nil }
+    let transform = frame.colorTransform(from: baseline)
+    let shift = frame.estimateShift(from: baseline, grid: grid, lumaShift: transform.lumaShift)
+    return measure(transform, shift) { x, y in
+      let p = (y * frame.width + x) * 3
+      return (Int(frame.rgb[p]), Int(frame.rgb[p + 1]), Int(frame.rgb[p + 2]))
+    }
+  }
 
   private func processSettledBGRA(
     source: any DartFrameSource,
@@ -1377,22 +1468,51 @@ internal final class DartVisionEngine {
   /// grouped darts (e.g. 7-11 mm apart in the bullseye) uncovered by pulling a neighbor
   /// can still register cleanly.
   private func matchesStillPresentMarker(
-    det: DartTipDetector.Detection,
+    normX: Double, normY: Double,
+    tail: (x: Double, y: Double)? = nil,
     xMm: Double,
     yMm: Double,
-    present: [Bool]
+    present: [Bool],
+    emptyShift: (dx: Int, dy: Int)
   ) -> Bool {
     for i in 0..<min(tracks.count, present.count) where present[i] {
       let existing = tracks[i].marker
       let tipDist = hypot(existing.hit.xMm - xMm, existing.hit.yMm - yMm)
-      if tipDist < 6.0 { return true }
-      // Compare shaft centre lines instead of padded, overlapping rectangles.
-      let dx = (existing.tipNormX - det.x) * Double(maskWidth)
-      let dy = (existing.tipNormY - det.y) * Double(maskHeight)
+      if tipDist < 6.0 && tail == nil { return true }
+      // Reproject the tracked board entry into this frame. Its original image
+      // coordinates may predate a small camera translation.
+      guard let tip = homography?.boardToNorm(xMm: existing.hit.xMm, yMm: existing.hit.yMm) else { continue }
+      let dx = (normX - tip.normX) * Double(maskWidth) - Double(emptyShift.dx)
+      let dy = (normY - tip.normY) * Double(maskHeight) - Double(emptyShift.dy)
       let sx = (existing.tailNormX - existing.tipNormX) * Double(maskWidth)
       let sy = (existing.tailNormY - existing.tipNormY) * Double(maskHeight)
-      let lateral = abs(dx * sy - dy * sx) / max(1, hypot(sx, sy))
-      if tipDist < 24 && lateral < max(4, boardDiameterPx * 0.005) { return true }
+      let length = hypot(sx, sy)
+      guard length >= 20 else { continue }
+      let lateral = abs(dx * sy - dy * sx) / length
+      // The fitted centre line can move to the edge of a reflective barrel.
+      // Allow its half-width; direction and overlap distinguish nearby shafts.
+      let radius = max(6, boardDiameterPx * 0.008)
+      if tail == nil && tipDist < 24 && lateral < radius { return true }
+      let along = (dx * sx + dy * sy) / length
+      // A collar or a changed barrel can yield an apparent entry much farther
+      // down the same shaft. It is not a new dart. Removed tracks are excluded
+      // by `present`, so pull-to-reveal can still discover the dart behind one.
+      // The dense barrel endpoint precedes the shaft and flight. Use the same
+      // extended axis as presence tracking, rather than treating that endpoint
+      // as the end of the physical dart.
+      let supportLength = length * 2
+      guard lateral < radius, along >= -8, along <= supportLength else { continue }
+      if let tail {
+        let tx = (tail.x - normX) * Double(maskWidth)
+        let ty = (tail.y - normY) * Double(maskHeight)
+        let newLength = hypot(tx, ty)
+        guard newLength >= 20, (tx * sx + ty * sy) / (newLength * length) >= 0.96 else { continue }
+        let tailLateral = abs((dx + tx) * sy - (dy + ty) * sx) / length
+        let overlap = min(supportLength, along + newLength) - max(0, along)
+        if tailLateral < radius && overlap >= max(20, min(length, newLength) * 0.5) { return true }
+      } else {
+        return true
+      }
     }
     return false
   }
@@ -1710,11 +1830,12 @@ internal final class DartVisionEngine {
       board: h,
       threshold: diffThreshold,
       transform: transform)
-    let exclusion: ((DartTipDetector.Detection, Double, Double) -> Bool)? = excludePresent.map {
-      present in
-      { [self] det, xMm, yMm in
-        self.matchesStillPresentMarker(det: det, xMm: xMm, yMm: yMm, present: present)
-      }
+    let present = excludePresent ?? markerPresent
+    let exclusion: (DartTipDetector.Detection, Double, Double) -> Bool = { [self] det, _, _ in
+      guard let mm = scorePosition(normX: det.x, normY: det.y) else { return true }
+      return self.matchesStillPresentMarker(normX: det.x, normY: det.y,
+        tail: (det.tailX, det.tailY), xMm: mm.xMm, yMm: mm.yMm,
+        present: present, emptyShift: emptyShift)
     }
     let classicalTip = detector.detect(
       roiMask: roiMaskScratch, allowFallthrough: allowFallthrough, isExcluded: exclusion)
@@ -1862,14 +1983,9 @@ internal final class DartVisionEngine {
           let pxX = cand.normX * Double(fullWidth)
           let pxY = cand.normY * Double(fullHeight)
 
-          let isSameAsExisting = markers.enumerated().contains { idx, m in
-            guard idx < present.count ? present[idx] : true else { return false }
-            let tipDistMm = hypot(m.hit.xMm - mm.xMm, m.hit.yMm - mm.yMm)
-            if tipDistMm < 6.0 { return true }
-            let dxPx = (m.tipNormX - cand.normX) * Double(fullWidth)
-            let dyPx = (m.tipNormY - cand.normY) * Double(fullHeight)
-            return hypot(dxPx, dyPx) < max(10.0, boardDiameterPx * 0.010)
-          }
+          let isSameAsExisting = matchesStillPresentMarker(normX: cand.normX, normY: cand.normY,
+            tail: (c.tailX, c.tailY), xMm: mm.xMm, yMm: mm.yMm,
+            present: present, emptyShift: emptyShift)
           if isSameAsExisting { continue }
 
           let syntheticBounds = DartPixelRect(
@@ -1915,14 +2031,8 @@ internal final class DartVisionEngine {
             px: px, py: py, roi: roi, radius: max(28, Int(boardDiameterPx * 0.03))) >= 140
           else { continue }
 
-          let isSameAsExisting = markers.enumerated().contains { idx, m in
-            guard idx < present.count ? present[idx] : true else { return false }
-            let tipDistMm = hypot(m.hit.xMm - mm.xMm, m.hit.yMm - mm.yMm)
-            if tipDistMm < 7.0 { return true }
-            let dxPx = (m.tipNormX - cand.normX) * Double(fullWidth)
-            let dyPx = (m.tipNormY - cand.normY) * Double(fullHeight)
-            return hypot(dxPx, dyPx) < max(12.0, boardDiameterPx * 0.012)
-          }
+          let isSameAsExisting = matchesStillPresentMarker(normX: cand.normX, normY: cand.normY,
+            xMm: mm.xMm, yMm: mm.yMm, present: present, emptyShift: emptyShift)
           if isSameAsExisting { continue }
 
           let syntheticBounds = DartPixelRect(

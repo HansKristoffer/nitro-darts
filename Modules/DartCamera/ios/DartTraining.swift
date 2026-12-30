@@ -46,6 +46,42 @@ internal struct DartTrainingExample {
   }
 }
 
+/// A manual reference recapture is valuable evidence of a missed dart or a
+/// stuck visit. Preserve the old reference before recovery destroys that state.
+/// These files deliberately have no training-label filename.
+internal struct DartTrainingDiagnostic {
+  let state: String
+  let settings: [String: Double]
+  let motion: Double
+  let diffPixels: Int
+  let markers: [DartVisionMarker]
+  let present: [Bool]
+  let anchors: [CalibrationPoint]
+  let empty, before, current: DartFrameBuffer
+
+  func files(session: String, camera: String,
+             encode: (DartFrameBuffer) throws -> Data) throws -> [String: Data] {
+    let metadata: [String: Any] = [
+      "kind": "nitro-darts-diagnostic-v1", "reason": "reference_recapture",
+      "session": session, "camera": camera, "state": state,
+      "settings": settings,
+      "motionScore": motion, "diffPixels": diffPixels,
+      "width": current.width, "height": current.height,
+      "anchors": anchors.map { [$0.normX, $0.normY] },
+      "tracks": markers.enumerated().map { index, marker -> [String: Any] in
+        ["id": marker.hit.id, "prediction": marker.hit.label,
+         "present": index < present.count && present[index],
+         "tipNorm": [marker.tipNormX, marker.tipNormY],
+         "tailNorm": [marker.tailNormX, marker.tailNormY],
+         "boardMm": [marker.hit.xMm, marker.hit.yMm]]
+      }
+    ]
+    return ["empty.png": try encode(empty), "before.png": try encode(before),
+            "current.png": try encode(current),
+            "diagnostic.json": try JSONSerialization.data(withJSONObject: metadata, options: [.prettyPrinted, .sortedKeys])]
+  }
+}
+
 internal final class DartTrainingStore {
   private let session = UUID().uuidString
   private let queue = DispatchQueue(label: "com.nitrodarts.training", qos: .utility)
@@ -65,6 +101,18 @@ internal final class DartTrainingStore {
 
   func capture(_ example: DartTrainingExample, camera: String, settings: [String: Double] = [:],
                encode: @escaping (DartFrameBuffer) throws -> Data) {
+    write(to: directory(example.marker.hit.id)) {
+      try example.files(session: self.session, camera: camera, settings: settings, encode: encode)
+    }
+  }
+
+  func capture(_ diagnostic: DartTrainingDiagnostic, camera: String,
+               encode: @escaping (DartFrameBuffer) throws -> Data) {
+    let folder = root.appendingPathComponent(session).appendingPathComponent("issue-\(UUID().uuidString)")
+    write(to: folder) { try diagnostic.files(session: self.session, camera: camera, encode: encode) }
+  }
+
+  private func write(to folder: URL, files: @escaping () throws -> [String: Data]) {
     guard slots.wait(timeout: .now()) == .success else {
       report("Training writer busy. Skipped this example.")
       return
@@ -72,7 +120,6 @@ internal final class DartTrainingStore {
     queue.async { [self] in
       defer { slots.signal() }
       let fm = FileManager.default
-      let folder = directory(example.marker.hit.id)
       do {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         var used = 0
@@ -81,7 +128,7 @@ internal final class DartTrainingStore {
             used += try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
           }
         }
-        let files = try example.files(session: session, camera: camera, settings: settings, encode: encode)
+        let files = try files()
         guard used + files.values.reduce(0, { $0 + $1.count }) <= limit else {
           report("Training folder full. Move examples out of Files → NitroDarts to resume.")
           return

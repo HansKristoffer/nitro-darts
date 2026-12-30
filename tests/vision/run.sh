@@ -18,5 +18,5 @@ else
   flags+=("$src/DartTraining.swift" "$src/DartFrameHistory.swift" "$src/DartPose.swift" "$src/DartRingCalibration.swift" "$src/DartTipDetector.swift")
 fi
 swiftc "${flags[@]}" "$src"/Dart{FrameBuffer,Homography,BoardScorer,VisionResult,VisionEngine}.swift \
-  tests/vision/{Types,main}.swift -o "$work/replay"
+  tests/vision/{Types,RecoveryChecks,main}.swift -o "$work/replay"
 "$work/replay" "$@"

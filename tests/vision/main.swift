@@ -458,6 +458,8 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
 
   let bgraEmpty = DirectBGRAFixture(ref)
 
+  runRecoveryChecks { DirectBGRAFixture($0) }
+
   // Sequence audit. Keep observing after each settle to catch delayed
   // duplicates, premature clears, and scores carried across player changes.
   do {

@@ -112,8 +112,14 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
               "focusLocked": camera.isFocusLocked ? 1 : 0
             ], encode: DartPhotoExporter.trainingPNG)
           }
+          self.engine.onTrainingDiagnostic = { [weak self] diagnostic in
+            guard let self else { return }
+            self.trainingStore.capture(diagnostic, camera: self.videoCameraState.deviceName,
+              encode: DartPhotoExporter.trainingPNG)
+          }
         } else {
           self.engine.onTrainingExample = nil
+          self.engine.onTrainingDiagnostic = nil
         }
       }
     }
