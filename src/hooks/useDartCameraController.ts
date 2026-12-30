@@ -10,7 +10,9 @@ import {
 } from 'app-dartcamera'
 import {
   loadCameraCalibration,
+  loadTrainingCollectionPreference,
   saveCameraCalibration,
+  saveTrainingCollectionPreference,
 } from '~/darts/calibrationStorage'
 import { CALIBRATION_WIRE_STEPS, rotateCalibrationAnchors } from '~/darts/scoring'
 import {
@@ -105,7 +107,10 @@ export function useDartCameraController(): DartCameraController {
   const [autoDetectPref, setAutoDetectPref] = useState<boolean>(true)
   const [autoRealignEnabled, setAutoRealignEnabled] = useState<boolean>(true)
   const [lockControls, setLockControls] = useState<boolean>(true)
-  const [collectTrainingData, setCollectTrainingData] = useState(false)
+  const [collectTrainingData, setCollectTrainingData] = useState(loadTrainingCollectionPreference)
+  useEffect(() => {
+    saveTrainingCollectionPreference(collectTrainingData)
+  }, [collectTrainingData])
   const [autoSaveFixes, setAutoSaveFixes] = useState<boolean>(true)
   const [diffThreshold, setDiffThreshold] = useState<number>(28)
   const [motionThreshold, setMotionThreshold] = useState<number>(0.015)

@@ -79,6 +79,16 @@ export function App() {
     routeRef.current = route
   }, [route])
 
+  useEffect(() => {
+    if (!camera.collectTrainingData) return
+    // Keep user edits, manual entries, undo and turn changes alongside the
+    // camera timeline. Predictions remain distinct from corrected scores.
+    camera.cameraRef.current?.recordTrainingEvent(
+      'match_state',
+      JSON.stringify({ route, match: matchSession })
+    )
+  }, [camera.collectTrainingData, camera.cameraRef, matchSession, route])
+
   const matchSnapshot = useMemo(
     () => (matchSession ? evaluateMatch(matchSession) : null),
     [matchSession]

@@ -64,6 +64,17 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   private var fpsWindowStart: TimeInterval = 0
   private var measuredFps: Double = 0
   private var lastStatsEmitTime: TimeInterval = 0
+  // Owned by videoQueue, alongside the detector and recording callbacks.
+  private var trainingEnabled = false
+  private var trainingVisible = false
+  private var trainingRunning = true
+  private var trainingActive = true
+  private var trainingRecorder: DartSessionRecorder?
+  private var lastTrainingState = ""
+  private var lastTrainingHeartbeat: Double = 0
+  private var trainingSourceTime: Double = 0
+  private var trainingCameraDrops = 0
+  private var recordingObservers: [NSObjectProtocol] = []
   private var currentResolutionW: Int = 0
   private var currentResolutionH: Int = 0
 
@@ -77,6 +88,12 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   var wantsRunning: Bool = true {
     didSet {
       guard wantsRunning != oldValue else { return }
+      let running = wantsRunning
+      videoQueue.async { [weak self] in
+        guard let self else { return }
+        self.trainingRunning = running
+        if !running { self.stopTrainingVideo(reason: "camera_stopped") }
+      }
       updateSessionRunningState()
     }
   }
@@ -100,16 +117,22 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
   var collectTrainingData = false {
     didSet {
+      guard collectTrainingData != oldValue else { return }
       let enabled = collectTrainingData
       videoQueue.async { [weak self] in
         guard let self else { return }
+        self.trainingEnabled = enabled
         if enabled {
+          self.lastTrainingState = ""
+          self.lastTrainingHeartbeat = 0
+          self.trainingCameraDrops = 0
+          self.beginTrainingSession()
           self.engine.onTrainingExample = { [weak self] example in
             guard let self else { return }
             let camera = self.videoCameraState
             self.trainingStore.capture(example, camera: camera.deviceName, settings: [
               "fps": self.measuredFps, "exposureLocked": camera.isExposureLocked ? 1 : 0,
-              "focusLocked": camera.isFocusLocked ? 1 : 0
+              "focusLocked": camera.isFocusLocked ? 1 : 0, "sourceTime": self.trainingSourceTime
             ], encode: DartPhotoExporter.trainingPNG)
           }
           self.engine.onTrainingDiagnostic = { [weak self] diagnostic in
@@ -117,9 +140,20 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
             self.trainingStore.capture(diagnostic, camera: self.videoCameraState.deviceName,
               encode: DartPhotoExporter.trainingPNG)
           }
+          self.engine.onTrainingReference = { [weak self] frame, anchors in
+            self?.trainingStore.captureReference(frame, anchors: anchors, encode: DartPhotoExporter.trainingPNG)
+          }
+          if let reference = self.engine.emptyReference, let board = self.engine.homography {
+            self.trainingStore.captureReference(reference, anchors: board.anchorPoints,
+              encode: DartPhotoExporter.trainingPNG)
+          }
         } else {
+          self.stopTrainingVideo(reason: "collection_disabled")
+          self.trainingStore.recordEvent("collection_stopped")
+          self.trainingStore.flush()
           self.engine.onTrainingExample = nil
           self.engine.onTrainingDiagnostic = nil
+          self.engine.onTrainingReference = nil
         }
       }
     }
@@ -130,6 +164,84 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       guard let self, self.engine.onTrainingExample != nil else { return }
       self.trainingStore.correct(id: dartId, label: label)
     }
+  }
+
+  func recordTrainingEvent(event: String, payload: String) {
+    let bytes = payload.utf8.count
+    guard bytes <= 2 * 1024 * 1024 else {
+      videoQueue.async { [weak self] in
+        guard let self, self.trainingEnabled else { return }
+        self.trainingStore.recordEvent("app_event_skipped", fields: ["name": event,
+          "reason": "payload_too_large", "bytes": bytes])
+      }
+      return
+    }
+    videoQueue.async { [weak self] in
+      guard let self, self.trainingEnabled,
+        let data = payload.data(using: .utf8),
+        let value = try? JSONSerialization.jsonObject(with: data) else { return }
+      self.trainingStore.recordEvent("app_event", fields: ["name": event, "payload": value,
+        "sourceTime": self.trainingSourceTime])
+    }
+  }
+
+  private func beginTrainingSession() {
+    #if SWIFT_PACKAGE
+    let bundle = Bundle.module
+    #else
+    let bundle = Bundle.main
+    #endif
+    let resources = [bundle.url(forResource: "BrioPose", withExtension: "json"),
+      bundle.url(forResource: "DartTipDetector", withExtension: "mlmodelc")].compactMap { $0 }
+    trainingStore.begin(metadata: [
+      "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
+      "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+      "system": ProcessInfo.processInfo.operatingSystemVersionString,
+      "cameraId": videoCameraState.deviceId, "cameraName": videoCameraState.deviceName,
+      "videoSegmentSeconds": 60, "models": resources.map(\.lastPathComponent)
+    ], resources: resources)
+  }
+
+  private func startTrainingVideoIfNeeded() {
+    guard trainingEnabled, trainingVisible, trainingRunning, trainingActive, trainingRecorder == nil else { return }
+    trainingRecorder = DartSessionRecorder(store: trainingStore) { [weak self] message in
+      DispatchQueue.main.async { [weak self] in self?.onCameraError?.callAndForget(message) }
+    }
+  }
+
+  private func stopTrainingVideo(reason: String) {
+    trainingRecorder?.stop(reason: reason)
+    trainingRecorder = nil
+  }
+
+  private func recordTrainingState(at time: Double, force: Bool = false) {
+    guard trainingEnabled else { return }
+    let visible = Set(engine.visibleMarkers.map { $0.hit.id })
+    let state = engine.detectorState + ":" + videoCameraState.deviceId
+      + ":" + engine.lastDetectionReason + ":\(engine.lastDetectionTime)"
+      + ":" + engine.markers.map { "\($0.hit.id)=\(visible.contains($0.hit.id))" }.joined(separator: ",")
+    guard force || state != lastTrainingState || time - lastTrainingHeartbeat >= 1 else { return }
+    lastTrainingState = state
+    lastTrainingHeartbeat = time
+    trainingStore.recordEvent("vision", fields: ["captureHostTime": time,
+      "sourceTime": trainingSourceTime, "state": engine.detectorState,
+      "motion": engine.lastMotionScore, "diffPixels": engine.lastDiffPixels,
+      "autoDetect": engine.autoDetectEnabled, "autoRealign": engine.autoRealignEnabled,
+      "motionThreshold": engine.motionThreshold, "diffThreshold": engine.diffThreshold,
+      "cameraId": videoCameraState.deviceId, "cameraName": videoCameraState.deviceName,
+      "width": currentResolutionW, "height": currentResolutionH, "fps": measuredFps,
+      "exposureLocked": videoCameraState.isExposureLocked, "focusLocked": videoCameraState.isFocusLocked,
+      "cameraDroppedFrames": trainingCameraDrops, "mlReady": engine.mlTipDetector?.isReady ?? false,
+      "poseEnabled": engine.poseModel != nil,
+      "lastDetectionReason": engine.lastDetectionReason, "lastDetectionHostTime": engine.lastDetectionTime,
+      "lastMLTips": engine.lastDetectionMLTips.map { [$0.normX, $0.normY, $0.confidence] },
+      "lastClassicalTip": engine.lastClassicalDetection.map { [$0.x, $0.y, $0.tailX, $0.tailY, $0.quality] } ?? [],
+      "anchors": engine.homography?.anchorPoints.map { [$0.normX, $0.normY] } ?? [],
+      "tracks": engine.markers.map { marker -> [String: Any] in
+        ["id": marker.hit.id, "prediction": marker.hit.label, "confidence": marker.hit.confidence,
+         "visible": visible.contains(marker.hit.id), "tipNorm": [marker.tipNormX, marker.tipNormY],
+         "tailNorm": [marker.tailNormX, marker.tailNormY]]
+      }])
   }
 
   var autoDetectEnabled: Bool = true {
@@ -188,6 +300,17 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     addGestureRecognizer(tap)
 
     observeCameraHotplug()
+    for (name, active) in [(UIApplication.willResignActiveNotification, false),
+                           (UIApplication.didBecomeActiveNotification, true)] {
+      recordingObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+        [weak self] _ in
+        self?.videoQueue.async { [weak self] in
+          guard let self else { return }
+          self.trainingActive = active
+          if !active { self.stopTrainingVideo(reason: "app_inactive") }
+        }
+      })
+    }
 
     // Load and compile CoreML model off the main thread (~800ms cold on device),
     // then publish to videoQueue where DartVisionEngine runs.
@@ -212,6 +335,8 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   }
 
   deinit {
+    trainingRecorder?.stop(reason: "camera_disposed")
+    for observer in recordingObservers { NotificationCenter.default.removeObserver(observer) }
     previewRotationObservation?.invalidate()
     overlayResyncWorkItem?.cancel()
     pendingControlLockWorkItem?.cancel()
@@ -248,6 +373,12 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    let visible = window != nil
+    videoQueue.async { [weak self] in
+      guard let self else { return }
+      self.trainingVisible = visible
+      if !visible { self.stopTrainingVideo(reason: "camera_detached") }
+    }
     if window != nil {
       reconfigureCamera()
     } else {
@@ -266,6 +397,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     var ok = false
     videoQueue.sync {
       ok = engine.setCalibrationPoints(points)
+      recordTrainingState(at: CACurrentMediaTime(), force: true)
     }
     refreshOverlayOnMain()
     return ok
@@ -286,6 +418,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
         return
       }
       let pts = self.engine.autoCalibrateFromLatestFrame() ?? []
+      self.recordTrainingState(at: CACurrentMediaTime(), force: true)
       self.refreshOverlayOnMain()
       completion(pts)
     }
@@ -294,6 +427,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   func clearCalibration() {
     videoQueue.async { [weak self] in
       self?.engine.clearCalibration()
+      self?.recordTrainingState(at: CACurrentMediaTime(), force: true)
       self?.refreshOverlayOnMain()
     }
   }
@@ -332,6 +466,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
   func resetVisit() {
     videoQueue.async { [weak self] in
       self?.engine.resetVisit()
+      self?.recordTrainingState(at: CACurrentMediaTime(), force: true)
       self?.refreshOverlayOnMain()
     }
   }
@@ -728,6 +863,10 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     }
 
     let now = CACurrentMediaTime()
+    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+    trainingSourceTime = pts.isFinite ? pts : 0
+    startTrainingVideoIfNeeded()
+    trainingRecorder?.append(sampleBuffer, hostTime: now, camera: videoCameraState.deviceId)
     if fpsWindowStart == 0 {
       fpsWindowStart = now
     }
@@ -742,9 +881,11 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     let wasCalibrated = engine.homography != nil
     let visibleBefore = engine.visibleCount
     let result = engine.processFrame(frame, timestamp: now)
+    recordTrainingState(at: now)
     if wasCalibrated && engine.homography == nil { refreshOverlayOnMain() }
 
     if let realigned = engine.consumeRealignEvent() {
+      recordTrainingState(at: now, force: true)
       refreshOverlayOnMain()
       DispatchQueue.main.async { [weak self] in
         self?.onCalibrationUpdated?.callAndForget((realigned.points, realigned.driftPx))
@@ -761,6 +902,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       // Partial pulls and manually advanced visits only change the overlay.
     }
     if result.boardCleared {
+      if trainingEnabled { trainingStore.recordEvent("board_cleared", fields: ["sourceTime": trainingSourceTime]) }
       DispatchQueue.main.async { [weak self] in
         self?.onBoardCleared?.callAndForget(())
       }
@@ -788,5 +930,10 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
         self?.onDebugStats?.callAndForget(stats)
       }
     }
+  }
+
+  func captureOutput(_ output: AVCaptureOutput, didDrop sampleBuffer: CMSampleBuffer,
+                     from connection: AVCaptureConnection) {
+    if trainingEnabled { trainingCameraDrops += 1 }
   }
 }

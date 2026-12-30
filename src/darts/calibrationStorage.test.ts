@@ -3,7 +3,9 @@ import { clearMemoryKVStores } from '@hanskristoffer/nitro-kit'
 import {
   clearCameraCalibration,
   loadCameraCalibration,
+  loadTrainingCollectionPreference,
   saveCameraCalibration,
+  saveTrainingCollectionPreference,
 } from './calibrationStorage'
 
 const SAMPLE_POINTS = [
@@ -16,6 +18,14 @@ const SAMPLE_POINTS = [
 describe('calibrationStorage', () => {
   beforeEach(() => {
     clearMemoryKVStores()
+  })
+
+  test('keeps training collection off until enabled and remembers the chosen setting', () => {
+    expect(loadTrainingCollectionPreference()).toBe(false)
+    saveTrainingCollectionPreference(true)
+    expect(loadTrainingCollectionPreference()).toBe(true)
+    saveTrainingCollectionPreference(false)
+    expect(loadTrainingCollectionPreference()).toBe(false)
   })
 
   test('saves and restores calibration by cameraId and falls back to cameraName on USB-C re-plug', () => {

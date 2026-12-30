@@ -35,12 +35,12 @@ internal struct DartFrameHistory {
     }
   }
 
-  mutating func nextInterrupted(at time: TimeInterval) -> DartFrameBuffer? {
+  mutating func nextInterrupted(at time: TimeInterval) -> (time: TimeInterval, frame: DartFrameBuffer)? {
     candidate = nil
     quietFrames = 0
     while !interrupted.isEmpty {
       let (timestamp, frame) = interrupted.removeFirst()
-      if time - timestamp <= 2 { return frame }
+      if time - timestamp <= 2 { return (timestamp, frame) }
     }
     return nil
   }

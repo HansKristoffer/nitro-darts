@@ -259,9 +259,9 @@ export function CalibrationScreen({
 
             <View className="flex flex-row items-center justify-between rounded-xl bg-surface border border-border px-3 py-2">
               <View className="flex-1">
-                <Text className="text-foreground text-xs font-semibold">Collect Training Examples</Text>
+                <Text className="text-foreground text-xs font-semibold">Collect Training Data</Text>
                 <Text className="text-muted text-xs">
-                  Save each throw, board motion and corrections locally in Files · 512 MB limit
+                  Record camera video, throws and corrections in Files. Pauses when storage is low.
                 </Text>
               </View>
               <SwitchView

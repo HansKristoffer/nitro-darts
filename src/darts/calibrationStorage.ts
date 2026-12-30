@@ -20,6 +20,14 @@ function getStore(): KVStore {
   return storeInstance
 }
 
+export function loadTrainingCollectionPreference(): boolean {
+  return getStore().getString('training:collect') === 'on'
+}
+
+export function saveTrainingCollectionPreference(enabled: boolean): void {
+  getStore().set('training:collect', enabled ? 'on' : 'off')
+}
+
 function keyForId(cameraId: string): string {
   return `cal:id:${cameraId}`
 }

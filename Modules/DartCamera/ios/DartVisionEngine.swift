@@ -17,6 +17,7 @@ internal final class DartVisionEngine {
 
   var onTrainingExample: ((DartTrainingExample) -> Void)?
   var onTrainingDiagnostic: ((DartTrainingDiagnostic) -> Void)?
+  var onTrainingReference: ((DartFrameBuffer, [CalibrationPoint]) -> Void)?
   var poseModel: DartPoseModel?
   private(set) var history = DartFrameHistory()
   var mlTipDetector: (any DartMLTipDetecting)?
@@ -48,6 +49,11 @@ internal final class DartVisionEngine {
   private(set) var detectorState: String = "needs_calibration"
   private(set) var lastMotionScore: Double = 0
   private(set) var lastDiffPixels: Int = 0
+  private(set) var lastDetectionReason = "not_attempted"
+  private(set) var lastDetectionTime: Double = 0
+  private(set) var lastDetectionMLTips: [DartMLTipCandidate] = []
+  private(set) var lastClassicalDetection: DartTipDetector.Detection?
+  private var frameTime: Double = 0
 
   var autoDetectEnabled: Bool = true
   var autoRealignEnabled: Bool = true
@@ -165,6 +171,10 @@ internal final class DartVisionEngine {
     maskWidth = 0
     maskHeight = 0
     lastDiffPixels = 0
+    lastDetectionReason = "not_attempted"
+    lastDetectionTime = 0
+    lastDetectionMLTips = []
+    lastClassicalDetection = nil
     tracks.removeAll()
     drainingVisit = false
     emptyReference = nil
@@ -190,6 +200,7 @@ internal final class DartVisionEngine {
       let homography, let current = latestFrame?.fullResolution()
     {
       onTrainingDiagnostic(DartTrainingDiagnostic(state: detectorState,
+        frameHostTime: frameTime,
         settings: ["motionThreshold": motionThreshold, "diffThreshold": Double(diffThreshold),
           "autoDetect": autoDetectEnabled ? 1 : 0, "autoRealign": autoRealignEnabled ? 1 : 0,
           "drainingVisit": drainingVisit ? 1 : 0],
@@ -309,6 +320,7 @@ internal final class DartVisionEngine {
       clearCalibration()
     }
     latestFrame = source
+    frameTime = timestamp
     if startupFirstFrameTime == 0 {
       startupFirstFrameTime = timestamp
     }
@@ -373,6 +385,7 @@ internal final class DartVisionEngine {
         let ref = DartFrameBuffer(width: frame.width, height: frame.height, rgb: avgRgb, luma: avgLuma)
         referenceAccumRgb = []
         emptyReference = ref
+        if let homography { onTrainingReference?(ref, homography.anchorPoints) }
         previousStable = ref
         referenceMLTips = mlTipDetector?.detectTips(from: ref) ?? []
         grid.sampleLuma(ref.luma, into: &emptyLuma)
@@ -537,13 +550,13 @@ internal final class DartVisionEngine {
       if !drainingVisit && tracks.count < Self.dartsPerVisit {
         while let earlier = history.nextInterrupted(at: timestamp) {
           guard let (hit, bounds, _) = detectNewDart(
-            current: earlier, baseline: prevStable, grid: grid,
-            roi: DartPixelRect(minX: 0, minY: 0, maxX: earlier.width, maxY: earlier.height),
+            current: earlier.frame, baseline: prevStable, grid: grid,
+            roi: DartPixelRect(minX: 0, minY: 0, maxX: earlier.frame.width, maxY: earlier.frame.height),
             allowFallthrough: true, excludePresent: markerPresent,
-            mlTips: mlTipDetector?.detectTips(from: earlier)),
-            history.supports(hit, earlier: earlier, baseline: stableLuma, grid: grid)
+            mlTips: mlTipDetector?.detectTips(from: earlier.frame)),
+            history.supports(hit, earlier: earlier.frame, baseline: stableLuma, grid: grid)
           else { continue }
-          accept(hit, bounds: bounds, frame: earlier, grid: grid, hasMore: false)
+          accept(hit, bounds: bounds, frame: earlier.frame, grid: grid, hasMore: false, capturedAt: earlier.time)
           // Leave sawMotion and calmSinceTime intact for the final board.
           return (hit, false)
         }
@@ -652,11 +665,13 @@ internal final class DartVisionEngine {
   // Every entry point (automatic, manual and reveal) commits the same state.
   private func accept(
     _ marker: DartVisionMarker, bounds: DartPixelRect, frame: DartFrameBuffer,
-    grid: DartMotionGrid, hasMore: Bool
+    grid: DartMotionGrid, hasMore: Bool, capturedAt: Double? = nil
   ) {
+    lastDetectionReason = "accepted"
     if let onTrainingExample, let previousStable, let homography {
       onTrainingExample(DartTrainingExample(
-        marker: marker, before: previousStable, after: frame, anchors: homography.anchorPoints,
+        marker: marker, frameHostTime: capturedAt ?? frameTime,
+        before: previousStable, after: frame, anchors: homography.anchorPoints,
         samples: history.samples, grid: grid, motionThreshold: motionThreshold, diffThreshold: diffThreshold))
     }
     previousStable = frame
@@ -815,6 +830,18 @@ internal final class DartVisionEngine {
   }
 
   // MARK: - Private helpers
+
+  private func canAnalyzeChange(totalAdded: Int, added: Int, changed: Int,
+                                mlTips: [DartMLTipCandidate]?) -> Bool {
+    lastDetectionTime = frameTime
+    lastDetectionMLTips = mlTips ?? []
+    lastClassicalDetection = nil
+    if totalAdded < 24 { lastDetectionReason = "too_little_foreground"; return false }
+    if added * 2 < changed { lastDetectionReason = "mostly_removed_pixels"; return false }
+    if changed >= maskPixelCount / 18 { lastDetectionReason = "widespread_change"; return false }
+    lastDetectionReason = "no_supported_dart"
+    return true
+  }
 
   private func sampledColorChange(
     source: any DartFrameSource, baseline: DartFrameBuffer, grid: DartMotionGrid
@@ -1045,6 +1072,7 @@ internal final class DartVisionEngine {
       rebuildBoardMask(width: source.width, height: source.height)
       if let refreshed = cachedFrame ?? source.fullResolution(), let grid = motionGrid {
         emptyReference = refreshed
+        onTrainingReference?(refreshed, result.homography.anchorPoints)
         previousStable = refreshed
         referenceMLTips = mlTipDetector?.detectTips(from: refreshed) ?? []
         grid.sampleLuma(refreshed.luma, into: &emptyLuma)
@@ -1644,7 +1672,7 @@ internal final class DartVisionEngine {
     lastDiffPixels = changed
     // Even the largest near-camera dart is ~1% of board pixels (and 3 darts combined ~1.5-4%).
     // Reject > 5.5% board-wide diffs (directional lighting shifts, bumped camera) before detection.
-    guard totalAdded >= 24, added * 2 >= changed, changed < maskPixelCount / 18 else { return nil }
+    guard canAnalyzeChange(totalAdded: totalAdded, added: added, changed: changed, mlTips: mlTips) else { return nil }
     let tileThreshold = max(25, (width * height) / 40000)
     var activeTiles = 0
     for c in tileBins where c >= tileThreshold { activeTiles += 1 }
@@ -1782,7 +1810,7 @@ internal final class DartVisionEngine {
     lastDiffPixels = changed
     // Even the largest near-camera dart is ~1% of board pixels (and 3 darts combined ~1.5-4%).
     // Reject > 5.5% board-wide diffs (directional lighting shifts, bumped camera) before detection.
-    guard totalAdded >= 24, added * 2 >= changed, changed < maskPixelCount / 18 else { return nil }
+    guard canAnalyzeChange(totalAdded: totalAdded, added: added, changed: changed, mlTips: mlTips) else { return nil }
     let tileThreshold = max(25, (width * height) / 40000)
     var activeTiles = 0
     for c in tileBins where c >= tileThreshold { activeTiles += 1 }
@@ -1833,12 +1861,18 @@ internal final class DartVisionEngine {
     let present = excludePresent ?? markerPresent
     let exclusion: (DartTipDetector.Detection, Double, Double) -> Bool = { [self] det, _, _ in
       guard let mm = scorePosition(normX: det.x, normY: det.y) else { return true }
-      return self.matchesStillPresentMarker(normX: det.x, normY: det.y,
+      let excluded = self.matchesStillPresentMarker(normX: det.x, normY: det.y,
         tail: (det.tailX, det.tailY), xMm: mm.xMm, yMm: mm.yMm,
         present: present, emptyShift: emptyShift)
+      if excluded {
+        self.lastDetectionReason = "existing_shaft"
+        self.lastClassicalDetection = det
+      }
+      return excluded
     }
     let classicalTip = detector.detect(
       roiMask: roiMaskScratch, allowFallthrough: allowFallthrough, isExcluded: exclusion)
+    if let classicalTip { lastClassicalDetection = classicalTip }
 
     let pose: DartPose? = classicalTip.flatMap { c in
       poseModel?.predict(rgb: roiRgbScratch, roi: roi,

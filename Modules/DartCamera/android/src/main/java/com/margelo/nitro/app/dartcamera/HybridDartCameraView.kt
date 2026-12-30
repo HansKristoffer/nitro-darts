@@ -17,6 +17,7 @@ class HybridDartCameraView private constructor(
   override var running: Boolean = true
   override var collectTrainingData: Boolean = false
   override fun recordCorrection(dartId: Double, label: String) {}
+  override fun recordTrainingEvent(event: String, payload: String) {}
   override var autoDetectEnabled: Boolean = true
   override var autoRealignEnabled: Boolean = true
   override var showOverlay: Boolean = true

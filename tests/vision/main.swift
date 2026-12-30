@@ -491,6 +491,8 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
     // the larger near-edge dart wins a single-frame scan.
     let rapid = DartVisionEngine()
     armBGRA(rapid, bgraEmpty)
+    var rapidCaptureTimes: [Double] = []
+    rapid.onTrainingExample = { rapidCaptureTimes.append($0.frameHostTime) }
     var far = empty
     drawDart(&far, tip: project(0, 166), slope: -0.02, length: 140)
     let early = DirectBGRAFixture(frame(far))
@@ -498,6 +500,8 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
     drawDart(&both, tip: project(0, -166), slope: 0.02, length: 190)
     check("first plateau", observe(rapid, early, at: 2, frames: 6), [])
     check("rapid arrival order", observe(rapid, DirectBGRAFixture(frame(both)), at: 2.2), ["D3", "D20"])
+    precondition(rapidCaptureTimes.count == 2 && rapidCaptureTimes[0] < 2.2 && rapidCaptureTimes[1] >= 2.2,
+      "Historical training images must retain their original capture time")
     check("rapid clear", observe(rapid, bgraEmpty, at: 4), ["clear"])
     check("bounce transient", observe(rapid, early, at: 6, frames: 6), [])
     check("bounce replaced by DBULL", observe(rapid, one, at: 6.2), ["DBULL"])
@@ -532,6 +536,7 @@ print("Stress bed \(stressCorrect)/84, undetected \(84-stressDetected)")
     precondition(pose.tip.y < pose.barrel.y && pose.barrel.y < pose.shaft.y && pose.shaft.y < pose.flight.y)
     precondition(abs(pose.tip.y - project(0, 0).normY * Double(height)) < 12)
     let files = try! capture.files(session: "test", camera: "Brio 500") { Data($0.rgb.prefix(12)) }
+    runTrainingStoreChecks(example: capture)
     let metadata = try! JSONSerialization.jsonObject(with: files["throw.labels.json"]!) as! [String: Any]
     precondition(metadata["reviewed"] as? Bool == false && metadata["prediction"] as? String == "DBULL")
     precondition(files["motion-0.pgm"] != nil && files["before.png"] != nil && files["after.png"] != nil)

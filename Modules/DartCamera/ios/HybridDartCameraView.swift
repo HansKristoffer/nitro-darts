@@ -26,6 +26,10 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
     view.recordCorrection(dartId: dartId, label: label)
   }
 
+  func recordTrainingEvent(event: String, payload: String) throws {
+    view.recordTrainingEvent(event: event, payload: payload)
+  }
+
   var autoDetectEnabled: Bool = true {
     didSet { view.autoDetectEnabled = autoDetectEnabled }
   }

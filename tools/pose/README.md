@@ -29,8 +29,8 @@ These are 512 new synthetic proposals on the training backgrounds. A separate di
 
 ## Collect and review a new session
 
-1. Enable **Camera → Collect Training Examples** on iPad. This defaults off on each app launch. It operates independently of Photos and stores images locally. The app enables iOS document sharing so its Documents directory is available in Files.
-2. Play normally and correct any errors. Each accepted detection writes full-resolution before and after PNGs, up to eight sampled motion previews in PGM format, and a label file under **On My iPad → NitroDarts → Training**. Each app camera instance gets a session folder. The label file records the camera, frame size, settings, calibration, prediction, optional estimated landmarks and subsequent corrections by detection ID. It omits player names. The collector skips examples if two writes are pending or the folder would exceed 512 MiB. Move completed sessions out of Training to free space.
+1. Enable **Camera → Collect Training Data** on iPad. It defaults off until first enabled and remembers your choice across launches. It operates independently of Photos and stores images locally. The app enables iOS document sharing so its Documents directory is available in Files.
+2. Play normally and correct any errors. Each accepted detection writes full-resolution before and after PNGs, up to eight sampled motion previews in PGM format, and a label file under **On My iPad → NitroDarts → Training**. Each app camera instance gets a session folder. The label file records the camera, frame size, settings, calibration, prediction, optional estimated landmarks and subsequent corrections by detection ID. It omits player names. The collector also records continuous camera video and a timestamped event log, including missed throws, rejected changes, removals, paused scoring and uncalibrated periods. Video uses the delivered sensor resolution and timestamps, no overlays or audio. Successful throws still keep lossless full-resolution PNGs. There is no 512 MiB folder cap; recording uses available storage while reserving 2 GiB for the device. Existing sessions are never automatically deleted. Queue overload and skipped images are logged, and a storage pause is reported.
 3. Copy the folders to a private dataset directory. Review each example using the commands below. A corrected score describes a scoring bed, so it cannot certify exact keypoints. The trainer skips unreviewed examples. Skip examples with invisible landmarks. Keep a whole separate session for evaluation.
 
 ```sh
@@ -45,7 +45,7 @@ LABEL=/path/to/session/dart-1/throw.labels.json
 
 The trainer uses approved after-images and landmarks. Before-images and motion previews are supporting evidence for review. Training is offline. Compare a candidate with the same held-out sessions before replacing `Modules/DartCamera/Resources/BrioPose.json`. Run both vision replay modes, rebuild the iOS app, and verify on the mounted Brio.
 
-When collection is enabled, **Capture Empty Board** also preserves the state just before replacing an existing reference. An `issue-…` folder contains the previous empty board, the last accepted frame, the current frame and `diagnostic.json` with calibration, detector state and visible tracks. These captures help investigate missed darts and visits stuck waiting for removal. They share the collector's queue and 512 MiB limit, remain local, and are not landmark-training labels. The initial reference capture creates no diagnostic. Keep the board physically empty when capturing its replacement; saving diagnostics does not verify that it is empty.
+When collection is enabled, **Capture Empty Board** also preserves the state just before replacing an existing reference. An `issue-…` folder contains the previous empty board, the last accepted frame, the current frame and `diagnostic.json` with calibration, detector state and visible tracks. These captures help investigate missed darts and visits stuck waiting for removal. They share the collector's bounded image queue and disk-space reserve, remain local, and are not landmark-training labels. The initial reference capture creates no diagnostic. Keep the board physically empty when capturing its replacement; saving diagnostics does not verify that it is empty.
 
 For a comparison against the currently bundled weights, preserve a baseline copy outside the checkout and pass it to the trainer:
 
@@ -67,6 +67,35 @@ The model still supplies landmarks and a barrel veto; it does not directly move 
 
 ## Temporal behavior
 
-While auto-detection is armed, the camera retains two seconds of sampled board luminance, capped at 64 frames, plus short-lived full-resolution views of quiet intervals between impacts. It never keeps a queue of camera pixel buffers. The detector checks the oldest interrupted view first, requires its changed shaft pixels to persist across recent frames and then scores the remaining change. It discards stale evidence on a camera, calibration or visit reset. Fully simultaneous arrivals and darts occluded throughout the entire buffer may still need manual correction.
+While auto-detection is armed, the camera retains two seconds of sampled board luminance, capped at 64 frames, plus short-lived full-resolution views of quiet intervals between impacts. The vision history owns RGB snapshots rather than retaining camera pixel buffers; the opt-in video recorder has its own bounded queue. The detector checks the oldest interrupted view first, requires its changed shaft pixels to persist across recent frames and then scores the remaining change. It discards stale evidence on a camera, calibration or visit reset. Fully simultaneous arrivals and darts occluded throughout the entire buffer may still need manual correction.
 
 The fast motion trigger uses luminance. Once a second while calm, a sampled RGB comparison can also trigger analysis of a persistent colour change, including removal of a dart whose brightness matches the board. It compensates for exposure and small translations, waits for settling, and leaves the empty reference intact. Both classical and ML proposals are associated with still-present shafts before scoring, including proposals on an existing barrel. Visibly separate nearby shafts remain eligible.
+
+## Continuous session recordings
+
+Each `Training/<session>/` directory contains:
+
+- `session.json`: schema, app build, initial camera information and recording policy.
+- `Models/`: exact BrioPose and compiled CoreML resources bundled with the recording app.
+- `video/*.mp4`: completed 60-second H.264 clips in sensor coordinates. Compression is lossy; the before/after PNGs retain original pixels. Clips keep the delivered frame rate rather than deliberately downsampling it. Actual gaps are logged. At 1080p the target bitrate is about 20.7 Mbps (roughly 9 GB/hour); actual size varies.
+- `events.ndjson`: frame indices with source timestamps and capture host timestamps; detector states, last rejection category, raw ML/classical proposals, calibration, tuning, visibility, camera controls, board clears, predictions, corrections and complete match-state changes (including manual entries and undo).
+- `reference-*/empty.png`: lossless references linked from throw metadata and timeline events.
+- `dart-*/`: existing lossless throw examples, motion previews and unapproved landmark labels.
+- `issue-*/`: pre-recapture diagnostic evidence.
+
+Video encoding runs on a separate queue. Three camera sample buffers, two PNG jobs and 512 metadata jobs may wait at once; the recorder records gaps instead of allowing an unbounded queue to stall scoring. Only the data pending in memory is bounded, not the duration or total size of a stored session. Correction events survive even when no PNG was saved. Recording pauses near the 2 GiB reserve and retries after space is freed. Move completed sessions out using Files or Xcode's app-container tools. Disabling collection finalizes the active clip; collection is also suspended when the camera is detached/stopped or the app becomes inactive. A crash or force-quit can leave the last `.partial.mp4` incomplete; completed clips remain usable. All data stays in the app's local Documents directory. Nothing is uploaded automatically.
+
+Inspect an exported session, then extract a written frame from one of its completed clips. FFmpeg is required only for extraction:
+
+```sh
+python3 tools/pose/session.py /private/dataset/SESSION_ID
+python3 tools/pose/session.py /private/dataset/SESSION_ID \
+  --segment CLIP_ID --frame 123 --output /private/review/new-example
+"$PY" tools/pose/review.py /private/review/new-example/frame.labels.json
+```
+
+The extraction preserves frame dimensions, media timestamps and original session identity. Throw metadata also keeps `frameHostTime` (the image capture time) separate from `observedHostTime` (the later scoring observation), so a dart recovered from video history is not paired with the wrong video frame. It uses the most recent calibration for that camera at the frame's capture time, including an explicit uncalibrated state. The label starts unreviewed with no invented landmarks. Supply and inspect all four visible points with `review.py` before approval. Scores and model estimates are evidence for review, not exact entry-point labels.
+
+Keep **every image and frame from one physical recording session in the same split**, including clips extracted into different review directories. A 99% scoring target must be measured on complete, independently annotated games that were not used for training or model selection. Measure wrong/missed/duplicate throws, clearing and recovery separately; landmark error alone is not scoring accuracy.
+
+Linux checks cover session persistence, resource snapshots, disk reserve, queue overload, correction retention and actual FFmpeg frame extraction. The new AVAssetWriter recorder still requires a native Release build and an on-device check of frame delivery, clip finalization, background/resume, disk pressure and scoring latency. Do not treat syntax checks or synthetic vision replays as iPad recording validation.
