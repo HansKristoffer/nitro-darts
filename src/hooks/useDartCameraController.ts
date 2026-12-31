@@ -126,6 +126,7 @@ export function useDartCameraController(): DartCameraController {
 
   const lastSavedSignatureRef = useRef<string>('')
   const restoredForCameraRef = useRef<string>('')
+  const unreadNotifiedRef = useRef(false)
 
   const refreshCameras = useCallback(() => {
     try {
@@ -549,6 +550,19 @@ export function useDartCameraController(): DartCameraController {
 
   const handleDebugStats = useCallback((next: CameraDebugStats) => {
     setStats(next)
+    // The engine re-checks a hidden dart every few seconds. Tell the players once per throw.
+    if (next.detectorState === 'unread_dart') {
+      if (!unreadNotifiedRef.current) {
+        unreadNotifiedRef.current = true
+        showToast({
+          title: "Can't see where that dart landed",
+          description: 'Another dart is in the way. Enter the score, or pull the front dart to reveal it.',
+          durationMs: 4500,
+        })
+      }
+    } else if (next.detectorState !== 'settling') {
+      unreadNotifiedRef.current = false
+    }
   }, [])
 
   const handleCameraError = useCallback((msg: string) => {

@@ -45,6 +45,8 @@ internal struct DartFrameHistory {
     return nil
   }
 
+  var hasInterrupted: Bool { !interrupted.isEmpty }
+
   mutating func finishMotion() {
     quietFrames = 0
     interrupted.removeAll()

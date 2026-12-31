@@ -192,7 +192,8 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     let bundle = Bundle.main
     #endif
     let resources = [bundle.url(forResource: "BrioPose", withExtension: "json"),
-      bundle.url(forResource: "DartTipDetector", withExtension: "mlmodelc")].compactMap { $0 }
+      bundle.url(forResource: "DartTipDetector", withExtension: "mlmodelc"),
+      bundle.url(forResource: "DartArrival", withExtension: "bin")].compactMap { $0 }
     trainingStore.begin(metadata: [
       "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
       "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
@@ -322,8 +323,10 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       let bundle = Bundle.main
       #endif
       let pose = bundle.url(forResource: "BrioPose", withExtension: "json").flatMap(DartPoseModel.load)
+      let arrival = bundle.url(forResource: "DartArrival", withExtension: "bin").flatMap(DartArrivalModel.load)
       self?.videoQueue.async { [weak self] in
         self?.brioPose = pose
+        self?.engine.arrivalModel = arrival
         self?.selectPoseModel()
         if detector.isReady { self?.engine.mlTipDetector = detector }
       }

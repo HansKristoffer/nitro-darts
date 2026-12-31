@@ -43,3 +43,71 @@ With training collection enabled, replacing an existing reference saves `empty.p
 Actual CoreML/iPad photo replay and a signed iPad build remain required when the Mac returns. The new synthetic appearance-change checks must not be reported as verification that the specific IMG_0031 duplicate is fixed.
 
 Local verification: both default and automatic replay modes passed 160/160 exact-bed and 84/84 stress throws, all visit checks and the new RGB/BGRA recovery checks. All 28 Bun tests and TypeScript passed. The SDK upgrade check reported no pending migrations. These engine changes have not been built or installed on the iPad.
+
+## Network-first scoring on real footage · 2026-12-31
+
+The synthetic suite scored 244/244 while players still reported missed darts, phantom darts and visits stuck on "pull darts". `tests/vision/real` now replays public [dartscribe](https://huggingface.co/datasets/geforcefan/dartscribe) sessions: a Winmau Blade 6 filmed by steep ring-mounted 720p webcams, with labelled impacts and hands pulling the darts. Each camera plays its whole session on one calibration and one empty board, using the bundled network's real predictions.
+
+| 27 sessions, 5,583 dart views | Before (`16e1513`) | One network | Two networks |
+| --- | ---: | ---: | ---: |
+| **Errors per dart** (wrong + missed + phantom) | 59.5% | 6.84% | **2.26%** |
+| Correct bed | 2,859 | 5,249 | 5,475 |
+| Wrong bed | 291 | 70 | 66 |
+| Missed | 2,433 | 264 | 42 |
+| Phantom scores | 598 | 48 | 18 |
+| Visits without any error | 617 / 1,938 | 1,613 / 1,938 | 1,824 / 1,938 |
+| Visits never cleared | 29 | 6 | 0 |
+| Median time from still dart to score | 0.43 s | 0.23 s | 0.23 s |
+
+`label-errors.json` lists 27 darts and 2 visits left out for all three. An agent checked each against the pictures: the label sits where no camera shows a dart, the tip is plainly in another bed, or the visit starts with darts in the board. With them included, one network has 7.87% errors and two have 3.28%.
+
+### What was wrong
+
+- **The weaker detector decided.** Shaft tracing chose the dart and the network could only adjust it. Where the network saw nothing, the traced shaft was right 5 times in 123. Where both agreed, the network was closer at every distance. Phantom scores then used up the visit's three slots, so real darts were missed.
+- **Visits stuck in `pull_darts`.** A camera that sagged about 3 px, or a lamp switched during a visit, left pulled darts looking present. Nothing scored until someone recaptured the empty board.
+- **Reversed shafts.** A dart found by the network alone was stored with its flight pointing at the camera. Removal tracking then watched bare board.
+- **Black points on black beds** are invisible, so evidence at the point alone rejected good predictions.
+
+### How it works now
+
+Two networks look at each settled board:
+
+- The **tip network** (CoreML, bundled before) sees one picture and reports every tip.
+- The **arrival network** (`DartArrivalModel`, 1.25 MB, plain Swift) compares the board before and after the throw and points at the tip that is new. It often places a hidden tip from the barrel alone.
+
+`DartTipMatcher` combines them:
+
+1. Both see the new tip within 8 mm: score the middle. Their errors are independent.
+2. Only the arrival network sees it: score it if a standing dart within 100 mm could hide the tip. The match screen marks unsure scores for review.
+3. Only the tip network sees it: score it if the board was empty, since nothing hides a first dart.
+
+Both use the same confidence limit, 0.25. While a hand pulls darts, both have to agree. Shaft tracing scores only without a network, or when the tip network saw a dart within 12 mm. A clear dart scores after 0.15 s of calm. Changes over 3.5% of the board wait 1.2 s for a hand to leave. The empty board is photographed again when neither network sees a dart twice and the calibrated beds are in place. A shaft that cannot be placed sets `unread_dart`, and the app asks for the score.
+
+### Tried and dropped
+
+| Idea | Result |
+| --- | --- |
+| Average a mirrored look | 98.40% → 98.54% right beds for twice the work |
+| One limit of 0.35 for every rule | phantoms tripled |
+| Never score a traced shaft | no gain, and it broke the lateral offset check |
+| Guess a hidden tip anywhere | 37 phantoms, mostly hands |
+| Wait for hands above 2.5% of the board | no gain, and 5% of scores took 1.3 s |
+
+### Limits
+
+- Each session was judged with arrival weights that never saw it, but it is the same rig and the same three cameras. The rules were tuned on half of the sessions (2.02%). The other half (2.50%) helped choose the last three, so it is no longer untouched.
+- The tip network was trained on dartscribe, and which sessions it held out is not recorded. Treat the comparison as sound and the absolute accuracy as optimistic for the office board.
+- The footage is stills held for 2.5 s, and 0.6 s for hands. It has no impact motion, 1080p detail or Brio exposure drift.
+- The remaining errors are mostly tips hidden behind another dart. A second camera is the real fix.
+- Nothing here has been built for iOS or timed on the iPad.
+
+### Run it
+
+```sh
+hf download geforcefan/dartscribe --repo-type dataset --local-dir DATASET   # 2 GB
+pip install -r tests/vision/real/requirements.txt
+python tests/vision/real/predict.py DATASET TIPS --jobs 12
+tests/vision/real/run.sh DATASET TIPS --visits 999 --split tune --arrival 'X{fold}.bin'
+```
+
+`tools/arrival/README.md` explains how to train `X0.bin` and `X1.bin`. Replay full sessions (`--visits 999`): stuck visits only show up there.

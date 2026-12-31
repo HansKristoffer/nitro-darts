@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 src=Modules/DartCamera/ios
-flags=(-O -whole-module-optimization)
+flags=(-O -whole-module-optimization -num-threads 8)
 if [[ ${1:-} == --baseline ]]; then
   shift
   # The first revision embedded CoreVideo in the buffer type. Strip just
@@ -15,8 +15,8 @@ if [[ ${1:-} == --baseline ]]; then
   src=$work
   flags+=(-D LEGACY)
 else
-  flags+=("$src/DartTraining.swift" "$src/DartFrameHistory.swift" "$src/DartPose.swift" "$src/DartRingCalibration.swift" "$src/DartTipDetector.swift")
+  flags+=("$src/DartArrivalModel.swift" "$src/DartArrivalDetector.swift" "$src/DartTipMatcher.swift" "$src/DartTraining.swift" "$src/DartFrameHistory.swift" "$src/DartPose.swift" "$src/DartRingCalibration.swift" "$src/DartTipDetector.swift")
 fi
 swiftc "${flags[@]}" "$src"/Dart{FrameBuffer,Homography,BoardScorer,VisionResult,VisionEngine}.swift \
-  tests/vision/{Types,RecoveryChecks,TrainingChecks,main}.swift -o "$work/replay"
+  tests/vision/{Types,RecoveryChecks,LearnedChecks,TrainingChecks,main}.swift -o "$work/replay"
 "$work/replay" "$@"

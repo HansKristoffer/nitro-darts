@@ -27,7 +27,13 @@ internal import Foundation
         let config = MLModelConfiguration()
         config.computeUnits = .all
         let mlModel = try MLModel(contentsOf: url, configuration: config)
-        self.vnModel = try VNCoreMLModel(for: mlModel)
+        let vnModel = try VNCoreMLModel(for: mlModel)
+        // Boxes are a fixed size around each tip, so the default overlap limit
+        // of 0.5 merges darts that land about 1 cm apart.
+        vnModel.featureProvider = try MLDictionaryFeatureProvider(dictionary: [
+          "iouThreshold": 0.7, "confidenceThreshold": Double(minConfidence),
+        ])
+        self.vnModel = vnModel
       } catch {
         self.vnModel = nil
       }
