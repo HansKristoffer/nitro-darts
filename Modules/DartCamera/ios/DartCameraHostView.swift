@@ -193,6 +193,7 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     #endif
     let resources = [bundle.url(forResource: "BrioPose", withExtension: "json"),
       bundle.url(forResource: "DartTipDetector", withExtension: "mlmodelc"),
+      bundle.url(forResource: "DartNumbers", withExtension: "bin"),
       bundle.url(forResource: "DartArrival", withExtension: "bin")].compactMap { $0 }
     trainingStore.begin(metadata: [
       "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
@@ -324,9 +325,11 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
       #endif
       let pose = bundle.url(forResource: "BrioPose", withExtension: "json").flatMap(DartPoseModel.load)
       let arrival = bundle.url(forResource: "DartArrival", withExtension: "bin").flatMap(DartArrivalModel.load)
+      let numbers = bundle.url(forResource: "DartNumbers", withExtension: "bin").flatMap(DartNumberRing.load)
       self?.videoQueue.async { [weak self] in
         self?.brioPose = pose
         self?.engine.arrivalModel = arrival
+        self?.engine.numberRing = numbers
         self?.selectPoseModel()
         if detector.isReady { self?.engine.mlTipDetector = detector }
       }
@@ -414,16 +417,24 @@ internal final class DartCameraHostView: UIView, AVCaptureVideoDataOutputSampleB
     return pts
   }
 
-  func autoCalibrateBoard(completion: @escaping ([CalibrationPoint]) -> Void) {
+  func autoCalibrateBoard(completion: @escaping (AutoCalibration) -> Void) {
     videoQueue.async { [weak self] in
       guard let self else {
-        completion([])
+        completion(AutoCalibration(points: [], foundTwenty: false))
         return
       }
-      let pts = self.engine.autoCalibrateFromLatestFrame() ?? []
+      let found = self.engine.autoCalibrateFromLatestFrame() ?? ([], false)
       self.recordTrainingState(at: CACurrentMediaTime(), force: true)
       self.refreshOverlayOnMain()
-      completion(pts)
+      completion(AutoCalibration(points: found.points, foundTwenty: found.foundTwenty))
+    }
+  }
+
+  func locateBoard(completion: @escaping (AutoCalibration) -> Void) {
+    videoQueue.async { [weak self] in
+      let found = self?.engine.locateBoard()
+      completion(AutoCalibration(
+        points: found?.board.anchorPoints ?? [], foundTwenty: found?.foundTwenty ?? false))
     }
   }
 

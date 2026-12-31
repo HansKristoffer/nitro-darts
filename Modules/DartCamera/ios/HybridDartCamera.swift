@@ -1,5 +1,6 @@
 internal import AVFoundation
 internal import NitroModules
+internal import UIKit
 
 final class HybridDartCamera: HybridDartCameraSpec {
   static func requestPermission() throws -> any Promise<Bool> {
@@ -22,5 +23,11 @@ final class HybridDartCamera: HybridDartCameraSpec {
 
   static func listCameras() throws -> [CameraDeviceInfo] {
     return CameraDeviceDiscovery.listCameraInfos()
+  }
+
+  static func setKeepAwake(enabled: Bool) throws {
+    DispatchQueue.main.async {
+      UIApplication.shared.isIdleTimerDisabled = enabled
+    }
   }
 }

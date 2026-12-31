@@ -8,8 +8,11 @@ import {
   advanceTurnInSession,
   buildCompletedMatchRecord,
   createMatchSession,
+  endTurnInSession,
   evaluateMatch,
+  type MatchSession,
   undoLastDartInSession,
+  visitKey,
 } from './engine'
 import { DEFAULT_MATCH_CONFIG, type MatchConfig } from './types'
 
@@ -337,5 +340,77 @@ describe('camera board clear', () => {
     const bust = addCameraDartToSession(onFifty, makeCameraHit(1, 'T20', 20, 3, 60))
     expect(evaluateMatch(bust).currentVisitBust).toBe(true)
     expect(evaluateMatch(advanceOnBoardClear(bust)).currentPlayerId).toBe('p2')
+  })
+})
+
+describe('ending a turn with darts that never scored', () => {
+  const labels = (session: MatchSession, turn: number) => session.turns[turn]?.darts.map((d) => d.label)
+
+  test('counts the missing darts as misses and passes the turn', () => {
+    let s = createMatchSession(makeConfig({ mode: 'x01' }))
+    s = addCameraDartToSession(s, makeCameraHit(1, 'T20', 20, 3, 60))
+    s = endTurnInSession(s)
+    expect(labels(s, 0)).toEqual(['T20', 'MISS', 'MISS'])
+    let snap = evaluateMatch(s)
+    expect(snap.currentPlayerId).toBe('p2')
+    expect(snap.playerStats['p1']).toMatchObject({ dartsThrown: 3, threeDartAvg: 60 })
+
+    // Three darts in the wall still hand the turn over.
+    s = endTurnInSession(s)
+    snap = evaluateMatch(s)
+    expect(labels(s, 1)).toEqual(['MISS', 'MISS', 'MISS'])
+    expect(snap.currentPlayerId).toBe('p1')
+    const ids = s.turns.flatMap((t) => t.darts.map((d) => d.id))
+    expect(new Set(ids).size).toBe(6)
+  })
+
+  test('undo gives the turn back with every dart that was thrown', () => {
+    const start = createMatchSession(makeConfig({ mode: 'x01' }))
+    const two = addManualDartToSession(addManualDartToSession(start, 20, 1), 5, 1)
+    let back = undoLastDartInSession(endTurnInSession(two))
+    expect(back.currentVisitDarts.map((d) => d.label)).toEqual(['S20', 'S5'])
+    expect(evaluateMatch(back).currentPlayerId).toBe('p1')
+    back = addManualDartToSession(back, 1, 1)
+    expect(back.currentVisitDarts.map((d) => d.slot)).toEqual([1, 2, 3])
+
+    expect(undoLastDartInSession(endTurnInSession(start)).currentVisitDarts).toEqual([])
+  })
+
+  test('a miss that turns out to be a dart is no longer assumed', () => {
+    let s = endTurnInSession(createMatchSession(makeConfig({ mode: 'x01' })))
+    s = adjustDartInSession(s, { turnIndex: 0, slotIndex: 2 }, 20, 3)
+    expect(evaluateMatch(s).x01['p1']?.lastVisitScore).toBe(60)
+    expect(undoLastDartInSession(s).currentVisitDarts.map((d) => d.label)).toEqual(['MISS', 'MISS'])
+  })
+
+  test('leaves a bust or a full turn as it was thrown', () => {
+    let s = createMatchSession(makeConfig({ mode: 'x01' }))
+    for (let i = 0; i < 3; i++) s = addManualDartToSession(s, 20, 1)
+    expect(labels(endTurnInSession(s), 0)).toEqual(['S20', 'S20', 'S20'])
+  })
+
+  test('the last turn of a round game can end on misses', () => {
+    const config = makeConfig({ mode: 'count_up' })
+    let s = createMatchSession({ ...config, countUp: { rounds: 5 } })
+    s = endTurnInSession(addManualDartToSession(s, 20, 1))
+    for (let i = 0; i < 9; i++) s = endTurnInSession(s)
+    expect(evaluateMatch(s)).toMatchObject({ isFinished: true, matchWinnerId: 'p1' })
+    expect(endTurnInSession(s)).toBe(s)
+  })
+
+  test('the countdown stops for a new dart, an undo and the next turn', () => {
+    const start = createMatchSession(makeConfig({ mode: 'x01' }))
+    const one = addManualDartToSession(start, 20, 1)
+    const over = endTurnInSession(one)
+    const others = [
+      addManualDartToSession(one, 5, 1),
+      undoLastDartInSession(one),
+      over,
+      undoLastDartInSession(over),
+    ]
+    for (const other of others) expect(visitKey(other)).not.toBe(visitKey(one))
+    // Correcting a score does not mean someone is still throwing.
+    const fixed = adjustDartInSession(one, { turnIndex: null, slotIndex: 0 }, 1, 1)
+    expect(visitKey(fixed)).toBe(visitKey(one))
   })
 })

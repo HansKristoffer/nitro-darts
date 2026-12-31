@@ -97,6 +97,37 @@ func runLearnedChecks(pack: (DartFrameBuffer) -> any DartFrameSource) {
     held.see([(0, -103), (-60, -80)])
     require(observe(busy, hand, at: 2, seconds: 1).isEmpty, "Scored under a hand")
 
+    // Nobody has to capture the empty board. Darts or a hand only delay it.
+    let fresh = DartVisionEngine(), looking = Network()
+    fresh.mlTipDetector = looking
+    require(fresh.setCalibrationPoints(anchors), "Calibration")
+    looking.see([(0, 166)])
+    require(observe(fresh, darts([(0, 166)]), at: 1, seconds: 6).isEmpty, "Scored before the board was seen empty")
+    require(fresh.emptyReference == nil && fresh.detectorState == "clear_board", "Darts taken for an empty board")
+    looking.see([])
+    _ = observe(fresh, hand, at: 7)
+    require(fresh.emptyReference == nil && fresh.detectorState == "needs_reference", "Hand taken for an empty board")
+    for i in 0..<12 { // A blurred arm the size of a few beds keeps moving over the board.
+      var arm = empty
+      for y in 200..<330 { for x in (500 + i % 2 * 120)..<(560 + i % 2 * 120) { arm[(y * width + x) * 3] = 215 } }
+      _ = observe(fresh, arm, at: 10 + Double(i) / 2, seconds: 0.5)
+    }
+    require(fresh.emptyReference == nil, "Moving arm taken for an empty board")
+    require(observe(fresh, empty, at: 16).isEmpty && fresh.emptyReference?.rgb == empty, "Empty board not found")
+    looking.see([(0, -103)])
+    require(observe(fresh, darts([(0, -103)]), at: 19).map(\.0) == ["T20"], "First dart after setup")
+
+    // Turning the number ring one step swaps red and green under the numbers.
+    let turned = DartVisionEngine()
+    turned.mlTipDetector = Network()
+    let oneStep = DartHomography.canonicalWirePointsMm.map { x, y in
+      let (c, s) = (cos(Double.pi / 10), sin(Double.pi / 10))
+      return project(x * c - y * s, x * s + y * c)
+    }
+    require(turned.setCalibrationPoints(oneStep), "Calibration on a turned ring")
+    _ = observe(turned, empty, at: 1)
+    require(turned.emptyReference != nil, "Turned number ring not recognised")
+
     // Lights on or off: recover on a bare board, never absorb a visible dart.
     // Uneven light cannot be cancelled by a global colour transform.
     func relit(_ image: [UInt8]) -> [UInt8] {
@@ -130,6 +161,52 @@ func runLearnedChecks(pack: (DartFrameBuffer) -> any DartFrameSource) {
     clear.see([(0, -103)])
     require(observe(relamp, relit(darts([(0, -103)])), at: 12).map(\.0) == ["T20"], "Scoring after relighting")
   }
+  // Auto Rings finds the 20 from the numbers, however the camera hangs. An odd
+  // turn is a moved number ring, with green under the 20.
+  let pictures = "Modules/DartCamera/Resources/DartNumbers.bin"
+  let greys = [UInt8](try! Data(contentsOf: URL(fileURLWithPath: pictures)))
+  require(DartNumberRing.load(URL(fileURLWithPath: weights)) == nil, "Loaded the wrong file as numbers")
+  func numbered(_ sectors: Int) -> [UInt8] {
+    var image = empty
+    for y in 0..<height {
+      for x in 0..<width {
+        guard let mm = board.normToBoard(
+          normX: (Double(x) + 0.5) / Double(width), normY: (Double(y) + 0.5) / Double(height)) else { continue }
+        let row = Int(((222 - hypot(mm.xMm, mm.yMm)) / 1.5).rounded(.down))
+        let sector = (atan2(mm.xMm, -mm.yMm) * 10 / .pi + 20.5).truncatingRemainder(dividingBy: 20)
+        let column = Int(((sector - sector.rounded(.down)) * 30).rounded(.down)) - 3
+        guard (0..<16).contains(row), (0..<24).contains(column) else { continue }
+        let grey = greys[((Int(sector) - sectors + 20) % 20) * 384 + row * 24 + column]
+        for k in 0..<3 { image[(y * width + x) * 3 + k] = grey }
+      }
+    }
+    return image
+  }
+  for upsideDown in [false, true] {
+    for sectors in [0, 2, 3, 10, 19, nil] {
+      var image = sectors.map(numbered) ?? empty
+      if upsideDown {
+        let upright = image
+        for i in 0..<(width * height) { for k in 0..<3 { image[i * 3 + k] = upright[(width * height - 1 - i) * 3 + k] } }
+      }
+      let engine = DartVisionEngine()
+      engine.numberRing = DartNumberRing.load(URL(fileURLWithPath: pictures))
+      _ = engine.processFrame(pack(frame(image)), timestamp: 1)
+      let look = engine.locateBoard()
+      require(engine.homography == nil && engine.detectorState == "needs_calibration", "Looking for the board changed the calibration")
+      let found = engine.autoCalibrateFromLatestFrame()
+      require(look?.foundTwenty == found?.foundTwenty && look?.board.anchorPoints.map(\.normX) == found?.points.map(\.normX), "Looking and calibrating disagree")
+      require(found?.points.count == 4 && found?.foundTwenty == (sectors != nil), "Turn \(sectors ?? -1): \(String(describing: found))")
+      guard let sectors else { continue }
+      let angle = Double(sectors) * .pi / 10
+      let p = project(103 * sin(angle), -103 * cos(angle))
+      let hit = engine.scoreNormalizedPoint(normX: upsideDown ? 1 - p.normX : p.normX, normY: upsideDown ? 1 - p.normY : p.normY)
+      require(hit.label == "T20", "Turned \(sectors), upside down \(upsideDown): read \(hit.label)")
+      require(engine.setCalibrationPoints(found!.points), "Restoring a found board")
+      require(engine.scoreNormalizedPoint(normX: hit.normX, normY: hit.normY).label == "T20", "Board moved when restored")
+    }
+  }
+
   // Which network decides. The drawn darts are too crude for the arrival
   // network, so these feed its answers in directly.
   let matcher = DartTipMatcher(
@@ -158,6 +235,6 @@ func runLearnedChecks(pack: (DartFrameBuffer) -> any DartFrameSource) {
   require(score(arrivals: [(-104, 0, 0.9)], tips: [(-111, 0)]) == ["S11"], "Networks not averaged")
   require(score(arrivals: [(0, -100, 0.9), (-103, 0, 0.9)], tips: [t20, t11], standing: [t20], fromEmpty: true) == ["T11"],
     "Scored a standing dart again")
-  print("Learned visits, arrivals, early scoring, hidden-dart reports, hand and lighting checks passed")
+  print("Learned visits, arrivals, early scoring, hidden-dart reports, hand, lighting and number-ring checks passed")
 }
 #endif

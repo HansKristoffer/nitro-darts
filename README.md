@@ -33,16 +33,19 @@ A lasting change triggers one full-resolution frame to locate the steel point or
 ## Quick Debug Flow at the Board
 
 1. **Mount the webcam** on the top half-ring (ideally slightly off 12:00, around 11:30 or 12:30) and make sure it does not shake when darts land.
-2. **Calibrate the board:** tap **Calibrate 4 Wires** and tap the 4 outer-double wire intersections on the live video (`5|20`, `13|6`, `17|3`, `8|11`), or try **Auto Rings**. Check the cyan grid against the wires. Auto Rings assumes an upright board. The colours repeat every two sectors, so always tap single 20 to check that it reads S20. Use manual calibration if it doesn't. The four taps also guide a fit to the visible colour regions.
+2. **Let it find the board:** pull the darts and stay out of view. With a USB-C camera the app fits the coloured rings and reads the numbers to find the 20, however the camera hangs. It calibrates once the board sits in the same place for two looks, 2 seconds apart. **Auto Rings** does the same on demand, and asks you to tap the 20 if it cannot read the numbers. **4-Wire** is the manual way: tap the 4 outer-double wire intersections on the live video (`5|20`, `13|6`, `17|3`, `8|11`). Check the cyan grid against the wires. The four taps also guide a fit to the visible colour regions.
 3. **Probe calibration:** tap anywhere on the calibrated board preview — the **Last Tap Probe** readout shows the exact projected board coordinates and score.
-4. **Arm the detector:** clear the board, keep **Focus/Exp Lock: ON**, and tap **Capture Empty Board**.
+4. **Clear the board:** keep **Focus/Exp Lock: ON** and pull any darts. The camera sees the empty board itself and starts scoring. If it never does, **Advanced settings → Use This View as Empty Board** forces it.
 5. **Throw 3 darts per turn & correct any misread:**
    - The system tracks **Dart 1 → Dart 2 → Dart 3**, showing each dart's score and the visit total. After Dart 3 lands, the detector enters `pull_darts` and waits for you to pull all 3 darts out before resetting for the next turn.
+   - **Darts that miss the board:** when the board is empty after one or two scored darts, the match counts down 8 seconds to the next player. A new dart or **Still throwing** stops it. If all three missed, the camera has nothing to see: tap **Missed all 3**. Missing darts count as misses, and **Undo** gives the turn back.
    - **Tap any dart slot (Dart 1 / 2 / 3)** to fix a wrong score with the inline multiplier + number pad.
    - **Save 3-Dart Photo to Photos:** saves the settled 3-dart frame to the iPad Photos library with the top `width×height` pixels **100% untouched** (for vision replay/tuning), a compact detected-vs-corrected caption strip appended *below* the image, and full JSON metadata (calibration anchors, tips, detected & corrected labels) in EXIF `UserComment`. With **Auto-Save Fixes: ON**, any corrected turn saves automatically once all 3 darts are thrown (or before pulling).
    - **Check tip** flags a weak fit or a point near a wire. Tune **Diff -/+** and **Mot -/+** live if needed.
 
-Recalibrate and capture a new empty board after moving the mount or changing cameras. The detector expects one new dart per settled image. A hidden point, a moving mount or several simultaneous changes can cause a missed or wrong score.
+The screen stays on during a match, until 30 minutes pass without a dart. A running match continues after the app restarts.
+
+If the camera moves so far that the saved calibration no longer finds an empty board, the app searches again after 10 seconds. That happens before scoring starts, so tap **Auto Rings** after moving the mount during a match. The detector expects one new dart per settled image. A hidden point, a moving mount or several simultaneous changes can cause a missed or wrong score.
 
 ## Verification
 

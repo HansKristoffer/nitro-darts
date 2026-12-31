@@ -11,6 +11,13 @@ export interface CalibrationPoint {
   normY: number
 }
 
+export interface AutoCalibration {
+  /** Empty when the rings were not found. */
+  points: CalibrationPoint[]
+  /** False when the numbers were not readable, so the player must point out the 20. */
+  foundTwenty: boolean
+}
+
 export interface DartHitEvent {
   id: number
   label: string

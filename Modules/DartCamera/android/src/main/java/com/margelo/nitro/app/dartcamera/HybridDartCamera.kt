@@ -9,5 +9,7 @@ class HybridDartCamera : HybridDartCameraSpec() {
     override fun getPermissionStatus(): String = "unsupported"
 
     override fun listCameras(): Array<CameraDeviceInfo> = emptyArray()
+
+    override fun setKeepAwake(enabled: Boolean) {}
   }
 }

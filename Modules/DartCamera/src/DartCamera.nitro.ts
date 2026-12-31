@@ -9,4 +9,6 @@ export declare class DartCamera extends HybridObject {
   static requestPermission(): Promise<boolean>
   static getPermissionStatus(): string
   static listCameras(): CameraDeviceInfo[]
+  /** Stops the tablet from going to sleep on its own. */
+  static setKeepAwake(enabled: boolean): void
 }

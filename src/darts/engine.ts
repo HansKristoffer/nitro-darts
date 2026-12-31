@@ -1014,8 +1014,35 @@ export function advanceTurnInSession(session: MatchSession, allowEmpty = false):
 }
 
 /**
+ * Ends the turn of a player who may have thrown darts that never reached the board.
+ * They count as misses, which keeps averages honest and leaves a slot to correct.
+ */
+export function endTurnInSession(session: MatchSession): MatchSession {
+  const snap = evaluateMatch(session)
+  if (snap.isFinished) return session
+  if (snap.awaitingTurnAdvance) return advanceTurnInSession(session)
+  const darts = [...session.currentVisitDarts]
+  while (darts.length < DARTS_PER_VISIT) {
+    const slot = (darts.length + 1) as 1 | 2 | 3
+    const id = `d_${session.nextDartSeq + darts.length - session.currentVisitDarts.length}`
+    darts.push({ ...makeManualDart(id, slot, 0, 0), assumed: true })
+  }
+  return advanceTurnInSession({
+    ...session,
+    currentVisitDarts: darts,
+    nextDartSeq: session.nextDartSeq + DARTS_PER_VISIT - session.currentVisitDarts.length,
+  })
+}
+
+/** Names the darts thrown so far this turn. A new dart, a new turn and an undo all give another name. */
+export function visitKey(session: MatchSession): string {
+  return [session.id, session.turns.length, session.currentVisitDarts.length, session.nextDartSeq].join(':')
+}
+
+/**
  * Undoes the last thrown dart. If no darts have been thrown in the current turn yet,
  * reopens the previous committed turn and pops its last dart!
+ * A turn that ended with assumed misses reopens with every dart that was really thrown.
  */
 export function undoLastDartInSession(session: MatchSession): MatchSession {
   if (session.currentVisitDarts.length > 0) {
@@ -1025,11 +1052,13 @@ export function undoLastDartInSession(session: MatchSession): MatchSession {
     }
   }
   if (session.turns.length === 0) return session
-  const prevTurn = session.turns[session.turns.length - 1]!
+  const { darts } = session.turns[session.turns.length - 1]!
+  let thrown = darts.length
+  while (thrown > 0 && darts[thrown - 1]!.assumed) thrown--
   return {
     ...session,
     turns: session.turns.slice(0, -1),
-    currentVisitDarts: prevTurn.darts.slice(0, -1),
+    currentVisitDarts: darts.slice(0, thrown < darts.length ? thrown : -1),
   }
 }
 
@@ -1059,6 +1088,7 @@ export function adjustDartInSession(
         multiplier,
         score,
         corrected,
+        assumed: undefined,
       }
     })
 

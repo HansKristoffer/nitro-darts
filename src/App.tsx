@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { device } from '@hanskristoffer/nitro-device'
 import { showToast } from '@hanskristoffer/nitro-ui'
 import { View } from '@nucss/nitro-ui'
-import type { DartHitEvent } from 'app-dartcamera'
+import { DartCamera, type DartHitEvent } from 'app-dartcamera'
 import { CameraPreviewPane, type CameraPaneMode } from '~/components/CameraPreviewPane'
 import { type AppRoute, TopNavBar } from '~/components/TopNavBar'
 import {
@@ -11,15 +11,21 @@ import {
   addManualDartToSession,
   adjustDartInSession,
   advanceOnBoardClear,
-  advanceTurnInSession,
   buildCompletedMatchRecord,
   createMatchSession,
+  endTurnInSession,
   evaluateMatch,
   formatModeSummary,
   type MatchSession,
   undoLastDartInSession,
+  visitKey,
 } from '~/darts/engine'
-import { loadMatches, recordCompletedMatch } from '~/darts/matchStorage'
+import {
+  loadLiveMatch,
+  loadMatches,
+  recordCompletedMatch,
+  saveLiveMatch,
+} from '~/darts/matchStorage'
 import {
   addPlayer,
   deletePlayer,
@@ -44,6 +50,9 @@ import { LeaderboardScreen } from '~/screens/LeaderboardScreen'
 import { MatchScreen } from '~/screens/MatchScreen'
 import { PlaySetupScreen, type SetupStep } from '~/screens/PlaySetupScreen'
 
+/** An abandoned match stops holding the screen on after this long without a dart. */
+const KEEP_AWAKE_MS = 30 * 60_000
+
 export function App() {
   const camera = useDartCameraController()
 
@@ -60,14 +69,16 @@ export function App() {
   )
 
   // Navigation & Active Match
-  const [route, setRoute] = useState<AppRoute>('play')
   const [setupStep, setSetupStep] = useState<SetupStep>('players')
-  const [matchSession, setMatchSession] = useState<MatchSession | null>(null)
+  const [matchSession, setMatchSession] = useState<MatchSession | null>(() => loadLiveMatch())
+  const [route, setRoute] = useState<AppRoute>(() => (matchSession ? 'match' : 'play'))
+  /** The visit whose darts left the board before the turn was over. */
+  const [clearedVisit, setClearedVisit] = useState<string | null>(null)
   const [cameraVisible, setShowMatchCamera] = useState<boolean | null>(null)
   const automaticScoring = camera.isReadyForAutoPlay && camera.autoDetectPref
   const showMatchCamera = cameraVisible ?? automaticScoring
 
-  const matchSessionRef = useRef<MatchSession | null>(null)
+  const matchSessionRef = useRef<MatchSession | null>(matchSession)
   const routeRef = useRef<AppRoute>(route)
   const recordedMatchIdsRef = useRef<Set<string>>(new Set())
 
@@ -122,6 +133,23 @@ export function App() {
       camera.resetCameraVisit()
     }
   }, [matchSession, matchSnapshot, camera])
+
+  // Declared after the recording above, so a finished match reaches the leaderboard before it is let go.
+  const matchIsLive = matchSession !== null && !matchSnapshot?.isFinished
+  useEffect(() => {
+    saveLiveMatch(matchIsLive ? matchSession : null)
+  }, [matchIsLive, matchSession])
+
+  // Every dart or turn restarts the clock.
+  useEffect(() => {
+    if (!matchIsLive && route !== 'camera') return
+    DartCamera.setKeepAwake(true)
+    const timer = setTimeout(() => DartCamera.setKeepAwake(false), KEEP_AWAKE_MS)
+    return () => {
+      clearTimeout(timer)
+      DartCamera.setKeepAwake(false)
+    }
+  }, [matchIsLive, matchSession, route])
 
   // Player roster CRUD
   const handleAddPlayer = useCallback(
@@ -245,13 +273,8 @@ export function App() {
     // A fallen dart and early retrieval can look identical to one camera.
     const advanced = advanceOnBoardClear(cur)
     if (advanced === cur) {
-      if (cur.currentVisitDarts.length > 0) {
-        showToast({
-          title: 'Board cleared early',
-          description: 'Check the score. Continue throwing or tap End Turn.',
-          durationMs: 3500,
-        })
-      }
+      // The match screen counts down to the next player unless another dart lands.
+      if (cur.currentVisitDarts.length > 0) setClearedVisit(visitKey(cur))
       return
     }
 
@@ -329,12 +352,22 @@ export function App() {
   const handleAdvanceTurn = useCallback(() => {
     setMatchSession((prev) => {
       if (!prev) return prev
-      const next = advanceTurnInSession(prev, true)
+      const next = endTurnInSession(prev)
       matchSessionRef.current = next
       return next
     })
     camera.resetCameraVisit()
   }, [camera])
+
+  /** The board is already empty here, so the camera has nothing to forget. */
+  const handleClearedTurnOver = useCallback(() => {
+    const cur = matchSessionRef.current
+    if (!cur || visitKey(cur) !== clearedVisit) return
+    const next = endTurnInSession(cur)
+    matchSessionRef.current = next
+    setMatchSession(next)
+    device.impact('light')
+  }, [clearedVisit])
 
   const handleUndoDart = useCallback(() => {
     setMatchSession((prev) => {
@@ -365,7 +398,6 @@ export function App() {
     setRoute('play')
   }, [camera])
 
-  const hasLiveMatch = matchSession !== null && !matchSnapshot?.isFinished
   const cameraPaneMode: CameraPaneMode =
     route === 'camera'
       ? 'full'
@@ -375,7 +407,7 @@ export function App() {
 
   const autoDetectActive =
     camera.autoDetectPref && !camera.orienting20 && !camera.calibrating &&
-    ((route === 'match' && hasLiveMatch) || route === 'camera')
+    ((route === 'match' && matchIsLive) || route === 'camera')
 
   return (
     <View className="flex flex-col flex-1 min-h-0 h-full bg-background pt-safe pb-safe">
@@ -386,7 +418,7 @@ export function App() {
           device.selection()
           setRoute(nextRoute)
         }}
-        hasActiveMatch={hasLiveMatch}
+        hasActiveMatch={matchIsLive}
         cameraStats={camera.stats}
         cameraPermission={camera.permission}
         isCameraReady={camera.isReadyForAutoPlay}
@@ -407,7 +439,7 @@ export function App() {
         {route === 'camera' ? (
           <CalibrationScreen
             camera={camera}
-            hasActiveMatch={hasLiveMatch}
+            hasActiveMatch={matchIsLive}
             onReturnToMatch={() => setRoute('match')}
             onGoToPlay={() => setRoute('play')}
           />
@@ -422,6 +454,9 @@ export function App() {
               onOpenCalibration={() => setRoute('camera')}
               onManualDart={handleManualDart}
               onAdjustDart={handleAdjustDart}
+              boardClearedEarly={matchSession !== null && visitKey(matchSession) === clearedVisit}
+              onStillThrowing={() => setClearedVisit(null)}
+              onClearedTurnOver={handleClearedTurnOver}
               onAdvanceTurn={handleAdvanceTurn}
               onUndoDart={handleUndoDart}
               onSaveEvalPhotoManual={handleSaveEvalPhotoManual}

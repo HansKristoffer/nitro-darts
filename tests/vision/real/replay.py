@@ -5,8 +5,8 @@
 DATASET is a checkout of huggingface.co/datasets/geforcefan/dartscribe. TIPS
 holds one JSON list of raw [normX, normY, confidence, width, height] boxes per
 image, from predict.py.
-Each camera in a session plays as one continuous game: calibration and the
-empty board come from the first visit only, as on the iPad.
+Each camera in a session plays as one continuous game: calibration comes from
+the first visit only, and the engine finds the empty board itself, as on the iPad.
 """
 import argparse, collections, concurrent.futures, glob, json, math, os, subprocess
 import cv2, numpy as np, yaml
@@ -108,7 +108,14 @@ def play(job):
         fresh = index == 0 or args.fresh
         if fresh: send("start")
         else: send("next_player")
-        log = [("throw-0", show(folder, "throw-0", anchors=taps if fresh else None))]
+        before = []
+        if args.fresh:
+            # Set up with the darts still in, then hands pulling them.
+            names = [f"throw-{data['dart_throws'][-1]['throw_number']}", "takeout-0", "takeout-1", "takeout-2"]
+            for name in names:
+                if os.path.exists(f"{folder}/{name}-device-{device}.jpg"):
+                    before.append((name, show(folder, name, 2.5, taps if not before else None)))
+        log = [("throw-0", show(folder, "throw-0", anchors=taps if fresh and not before else None))]
         for throw in data["dart_throws"]:
             log.append((f"throw-{throw['throw_number']}", show(folder, f"throw-{throw['throw_number']}")))
         for name in ("takeout-0", "takeout-1", "takeout-2"):
@@ -120,7 +127,8 @@ def play(job):
                 if e["event"] != "hit": continue
                 x, y = cv2.perspectiveTransform(np.array([[[e["nx"] * w, e["ny"] * h]]]), to_mm)[0][0]
                 hits.append({**e, "stage": stage, "px": float(x), "py": float(y)})
-        results.append({"visit": folder.split("throws/")[1], "device": device, "index": index, "hits": hits,
+        armed = next((s for s, v in before + log for e in v if e["event"] == "armed"), None)
+        results.append({"armed": armed, "visit": folder.split("throws/")[1], "device": device, "index": index, "hits": hits,
                         "truth": [{**(truth(t) or {"label": None}), "stage": f"throw-{t['throw_number']}"} for t in data["dart_throws"]],
                         "cleared": any(e["event"] == "clear" for s, v in log if s.startswith(("take", "empty")) for e in v),
                         "states": {s: v[-1] for s, v in log}, "early": sum(e["event"] == "clear" for s, v in log if s.startswith("throw") and s != "throw-0" for e in v),
@@ -184,7 +192,7 @@ def main():
     p.add_argument("--iou", type=float, default=0.7)
     p.add_argument("--split", choices=["tune", "test"], help="alternate sessions; keep test out of any tuning")
     p.add_argument("--cases", help="reuse this frozen list of visits, or write it if missing")
-    p.add_argument("--fresh", action="store_true", help="recapture the empty board before every visit")
+    p.add_argument("--fresh", action="store_true", help="set the camera up again before every visit, with its darts still in the board")
     args = p.parse_args()
     jobs = []
     sessions = sorted(glob.glob(args.dataset + "/throws/*"))
@@ -219,6 +227,7 @@ def main():
     print(f"perfect visits {total['perfect']}/{total['visits']}, never cleared {total['stuck']}, cleared early {total['early']}, "
           f"tip error median {errors[len(errors) // 2]:.2f} p90 {errors[len(errors) * 9 // 10]:.2f} mm, "
           f"score shown after median {delays[len(delays) // 2]:.2f} p95 {delays[len(delays) * 95 // 100]:.2f} s, slowest frame median {slow[len(slow) // 2]:.1f} p95 {slow[len(slow) * 95 // 100]:.1f} ms")
+    print("empty board found on", dict(collections.Counter(r["armed"] for r in results if args.fresh or r["index"] == 0)))
     if args.json:
         with open(args.json, "w") as f: json.dump({"rows": rows, "results": results}, f)
 

@@ -86,12 +86,23 @@ final class HybridDartCameraView: HybridDartCameraViewSpec {
     return view.getCalibrationPoints()
   }
 
-  func autoCalibrateBoard() throws -> any Promise<[CalibrationPoint]> {
+  func autoCalibrateBoard() throws -> any Promise<AutoCalibration> {
     let hostView = view
     return .async {
       await withCheckedContinuation { continuation in
-        hostView.autoCalibrateBoard { points in
-          continuation.resume(returning: points)
+        hostView.autoCalibrateBoard { found in
+          continuation.resume(returning: found)
+        }
+      }
+    }
+  }
+
+  func locateBoard() throws -> any Promise<AutoCalibration> {
+    let hostView = view
+    return .async {
+      await withCheckedContinuation { continuation in
+        hostView.locateBoard { found in
+          continuation.resume(returning: found)
         }
       }
     }

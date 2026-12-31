@@ -1,7 +1,9 @@
 import { createKVStore, isNitroRuntimeAvailable, type KVStore } from '@hanskristoffer/nitro-kit'
+import { evaluateMatch, type MatchSession } from './engine'
 import type { CompletedMatchRecord } from './types'
 
 const MATCHES_KEY = 'matches:v1'
+const LIVE_MATCH_KEY = 'matches:live:v1'
 const MAX_STORED_MATCHES = 500
 
 let storeInstance: KVStore | null = null
@@ -47,6 +49,24 @@ export function recordCompletedMatch(record: CompletedMatchRecord): CompletedMat
   const next = [...existing, record]
   saveMatches(next)
   return next
+}
+
+/** Keeps the running match across an app restart. Pass null once it is over. */
+export function saveLiveMatch(session: MatchSession | null): void {
+  if (session) getStore().set(LIVE_MATCH_KEY, JSON.stringify(session))
+  else getStore().remove(LIVE_MATCH_KEY)
+}
+
+export function loadLiveMatch(): MatchSession | null {
+  const raw = getStore().getString(LIVE_MATCH_KEY)
+  if (!raw) return null
+  try {
+    const session = JSON.parse(raw) as MatchSession
+    // Scoring it proves that this version of the app can still play it.
+    return evaluateMatch(session).currentPlayerId ? session : null
+  } catch {
+    return null
+  }
 }
 
 export function clearAllMatches(): void {

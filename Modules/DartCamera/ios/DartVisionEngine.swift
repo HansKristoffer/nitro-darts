@@ -22,6 +22,7 @@ internal final class DartVisionEngine {
   private(set) var history = DartFrameHistory()
   var mlTipDetector: (any DartMLTipDetecting)?
   /// Compares the board before and after a throw. Without it the tip network decides alone.
+  var numberRing: DartNumberRing?
   var arrivalModel: DartArrivalModel? {
     didSet { arrivalDetector = nil }
   }
@@ -70,7 +71,8 @@ internal final class DartVisionEngine {
   var motionThreshold: Double = 0.015
   var diffThreshold: Int = 28
 
-  private var pendingStartupRefine: Bool = false
+  private var lastArmCheckTime: TimeInterval = 0
+  private var boardOccupied = false
   private var startupFirstFrameTime: TimeInterval = 0
   private var lastRealignAttemptTime: TimeInterval = 0
   private let minRealignIntervalSeconds: TimeInterval = 1.5
@@ -131,29 +133,14 @@ internal final class DartVisionEngine {
     guard let h = DartHomography(calibrationPoints: points) else {
       return false
     }
-    let hadWarmup = startupFirstFrameTime > 0
-    let refined: DartHomography?
-    let shouldDeferRefine: Bool
-    if let src = latestFrame, !hadWarmup || emptyReference != nil {
-      refined = src.withBGRA { ptr, stride in
+    let refined = latestFrame.flatMap { src in
+      src.withBGRA { ptr, stride in
         DartRingCalibration(bgra: ptr, width: src.width, height: src.height, bytesPerRow: stride).refine(h)
       } ?? src.fullResolution().flatMap { DartRingCalibration($0).refine(h) }
-      shouldDeferRefine = false
-    } else if let src = latestFrame {
-      // Restored shortly after camera startup: refine geometry now, but defer startup auto-arm
-      // until camera exposure warmup completes.
-      refined = src.withBGRA { ptr, stride in
-        DartRingCalibration(bgra: ptr, width: src.width, height: src.height, bytesPerRow: stride).refine(h)
-      } ?? src.fullResolution().flatMap { DartRingCalibration($0).refine(h) }
-      shouldDeferRefine = autoRealignEnabled
-    } else {
-      refined = nil
-      shouldDeferRefine = autoRealignEnabled
     }
     let savedFirstFrameTime = startupFirstFrameTime
     applyCalibration(refined ?? h)
     startupFirstFrameTime = savedFirstFrameTime
-    pendingStartupRefine = shouldDeferRefine
     return true
   }
 
@@ -201,7 +188,9 @@ internal final class DartVisionEngine {
     lastVisitSnapshot = nil
     referenceMLTips = []
     pendingMultiDartRecheck = false
-    pendingStartupRefine = false
+    lastArmCheckTime = 0
+    boardOccupied = false
+    bareBoardSightings = 0
     pendingRealignEvent = nil
     startupFirstFrameTime = 0
     lastRealignAttemptTime = 0
@@ -345,23 +334,20 @@ internal final class DartVisionEngine {
     }
     guard homography != nil else { return (nil, false) }
 
-    // Startup refinement for a calibration restored from storage.
-    // Wait ~1.5s after the first video frame so USB-C webcams (Brio 500) finish auto-exposure
-    // warmup before attempting alignment or empty-board auto-arm.
-    if pendingStartupRefine && timestamp - startupFirstFrameTime >= 1.5 {
-      pendingStartupRefine = false
-      if autoRealignEnabled {
-        let mlTips = mlTipDetector?.detectTips(from: source)
-        _ = tryAutoRealignOnEmptyBoard(
-          source: source, timestamp: timestamp, maxDriftPx: 80.0, minDriftPx: 2.0,
-          autoArmIfEmpty: true, mlTips: mlTips)
-      }
-    }
-
     if maskWidth != source.width || maskHeight != source.height {
       rebuildBoardMask(width: source.width, height: source.height)
     }
     guard let grid = motionGrid else { return (nil, false) }
+
+    // Without an empty picture, keep looking for a bare board. The first 1.5 s
+    // let a USB-C webcam (Brio 500) finish its exposure warmup.
+    if emptyReference == nil, pendingReferenceCompletion == nil,
+      timestamp - startupFirstFrameTime >= 1.5, timestamp - lastArmCheckTime >= 0.5
+    {
+      lastArmCheckTime = timestamp
+      armOnBareBoard(source: source, grid: grid)
+      return (nil, false)
+    }
 
     // Only the explicit reference capture needs consecutive full frames.
     if let completion = pendingReferenceCompletion {
@@ -849,21 +835,25 @@ internal final class DartVisionEngine {
     return nil
   }
 
-  func autoCalibrateFromLatestFrame() -> [CalibrationPoint]? {
-    guard let src = latestFrame else { return nil }
-    let h: DartHomography?
-    if let direct = src.withBGRA({ ptr, stride in
-      DartRingCalibration(bgra: ptr, width: src.width, height: src.height, bytesPerRow: stride).automatic()
-    }) {
-      h = direct
-    } else if let frame = src.fullResolution() {
-      h = DartRingCalibration(frame).automatic()
-    } else {
-      h = nil
+  /// Fits the coloured rings, then reads the numbers to find the 20. Without
+  /// readable numbers the rings still fit, but someone has to point out the 20.
+  /// Only looks: the current calibration stays as it is.
+  func locateBoard() -> (board: DartHomography, foundTwenty: Bool)? {
+    guard let frame = latestFrame?.fullResolution() else { return nil }
+    let rings = DartRingCalibration(frame)
+    guard let fitted = rings.automatic() else { return nil }
+    let sectors = numberRing?.sectorsToTwenty(fitted, width: frame.width, height: frame.height) { x, y in
+      let i = (y * frame.width + x) * 3
+      return 0.299 * Float(frame.rgb[i]) + 0.587 * Float(frame.rgb[i + 1]) + 0.114 * Float(frame.rgb[i + 2])
     }
-    guard let fitted = h else { return nil }
-    applyCalibration(fitted)
-    return fitted.anchorPoints
+    let turned = sectors.flatMap { fitted.turned(bySectors: $0) }
+    return (turned ?? fitted, turned != nil)
+  }
+
+  func autoCalibrateFromLatestFrame() -> (points: [CalibrationPoint], foundTwenty: Bool)? {
+    guard let found = locateBoard() else { return nil }
+    applyCalibration(found.board)
+    return (found.board.anchorPoints, found.foundTwenty)
   }
 
   // MARK: - Private helpers
@@ -1071,11 +1061,11 @@ internal final class DartVisionEngine {
   /// A lamp, or a camera that sags by a few pixels over an evening, can leave
   /// pulled darts looking present or block scoring until someone recaptures the
   /// empty board. Accept a bare board after the network sees no darts twice,
-  /// about 1.5 s apart, with the calibrated beds visible (no hand covers them).
+  /// up to 1.5 s apart, with the calibrated beds visible (no hand covers them).
   private func confirmedBareBoard(
-    source: any DartFrameSource, mlTips: [DartMLTipCandidate]?
+    source: any DartFrameSource, mlTips: [DartMLTipCandidate]?, maxDriftPx: Double = 12
   ) -> (frame: DartFrameBuffer, board: DartHomography, driftPx: Double)? {
-    guard autoRealignEnabled, let mlTips, let homography,
+    guard autoRealignEnabled || emptyReference == nil, let mlTips, let homography,
       // A dart the network never recognised could still be in the board.
       tracks.allSatisfy({ !$0.present || $0.networkSaw }),
       !mlTips.contains(where: { !isStaticReferenceMLTip($0, width: source.width, height: source.height) }),
@@ -1087,14 +1077,33 @@ internal final class DartVisionEngine {
     }
     let drift = anchorDriftPixels(from: homography, to: fit.homography, width: frame.width, height: frame.height)
     // Strong light washes out some beds. Fewer will do while they stay in place.
-    guard drift < 3 ? fit.matchedBeds >= 20 : drift < 12 && fit.matchedBeds >= 32 else {
+    guard drift < 3 ? fit.matchedBeds >= 20 : drift < maxDriftPx && fit.matchedBeds >= 32 else {
       bareBoardSightings = 0
       return nil
     }
     bareBoardSightings += 1
     guard bareBoardSightings >= 2 else { return nil }
     bareBoardSightings = 0
-    return (frame, drift >= 2 && fit.matchedBeds >= 32 ? fit.homography : homography, drift)
+    return (frame, autoRealignEnabled && drift >= 2 && fit.matchedBeds >= 32 ? fit.homography : homography, drift)
+  }
+
+  /// Takes the first empty picture without anyone asking for it. The board may
+  /// have moved further since its calibration was saved than it does in play.
+  /// Both looks have to match, since a hand pulling darts can hide them.
+  private func armOnBareBoard(source: any DartFrameSource, grid: DartMotionGrid) {
+    guard source.motionLuma(grid, into: &currentLuma) else { return }
+    if hasPreviousLuma {
+      let change = grid.motion(currentLuma, from: previousLuma, tileCounts: &tileCounts)
+      if change.global > motionThreshold || change.local > 0.08 { bareBoardSightings = 0 }
+    }
+    swap(&previousLuma, &currentLuma)
+    hasPreviousLuma = true
+    let tips = mlTipDetector?.detectTips(from: source)
+    boardOccupied = tips?.isEmpty == false
+    if let bare = confirmedBareBoard(source: source, mlTips: tips, maxDriftPx: 80) {
+      adoptEmptyBoard(bare, mlTips: tips)
+    }
+    updateStateLabel()
   }
 
   /// An empty board that no longer matches its picture, after a bump or with new
@@ -1144,9 +1153,7 @@ internal final class DartVisionEngine {
     source: any DartFrameSource,
     timestamp: TimeInterval,
     cachedFrame: DartFrameBuffer? = nil,
-    maxDriftPx: Double = 60.0,
     minDriftPx: Double = 2.0,
-    autoArmIfEmpty: Bool = false,
     mlTips: [DartMLTipCandidate]? = nil
   ) -> Bool {
     guard autoRealignEnabled, tracks.isEmpty, let currentH = homography else { return false }
@@ -1173,15 +1180,7 @@ internal final class DartVisionEngine {
 
     let driftPx = anchorDriftPixels(
       from: currentH, to: result.homography, width: source.width, height: source.height)
-    guard driftPx <= maxDriftPx else { return false }
-
-    // A failed/unavailable model cannot certify a new reference. Never replace
-    // the board during an explicit capture, even if warmup expires mid-capture.
-    guard pendingReferenceCompletion == nil else { return false }
-    if emptyReference == nil {
-      guard autoArmIfEmpty, result.matchedBeds >= 32, let mlTips,
-        !mlTips.contains(where: { $0.confidence >= 0.40 }) else { return false }
-    }
+    guard driftPx <= 60 else { return false }
 
     if driftPx >= minDriftPx {
       // Protect emptyReference from absorbing an embedded dart during a camera bump:
@@ -1221,9 +1220,6 @@ internal final class DartVisionEngine {
       return true
     }
 
-    if autoArmIfEmpty && emptyReference == nil {
-      beginReferenceCapture { _ in }
-    }
     return false
   }
 
@@ -1334,7 +1330,7 @@ internal final class DartVisionEngine {
     } else if pendingReferenceCompletion != nil {
       detectorState = "capturing_ref"
     } else if emptyReference == nil {
-      detectorState = "needs_reference"
+      detectorState = boardOccupied ? "clear_board" : "needs_reference"
     } else if !autoDetectEnabled {
       detectorState = "paused"
     } else if drainingVisit || tracks.count >= Self.dartsPerVisit {

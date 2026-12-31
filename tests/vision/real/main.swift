@@ -81,12 +81,14 @@ final class Player {
   func step(_ frame: RecordedFrame, _ name: String, _ dt: Double) {
     clock += dt
     let start = DispatchTime.now().uptimeNanoseconds
+    let wasArmed = engine.emptyReference != nil
     let result = engine.processFrame(frame, timestamp: clock)
     slowest = max(slowest, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
     if let m = result.detected {
       emit(["event": "hit", "frame": name, "label": m.hit.label, "x": m.hit.xMm, "y": m.hit.yMm,
         "nx": m.tipNormX, "ny": m.tipNormY, "tx": m.tailNormX, "ty": m.tailNormY, "conf": m.hit.confidence, "delay": clock - shown])
     }
+    if !wasArmed, engine.emptyReference != nil { emit(["event": "armed", "frame": name]) }
     if result.boardCleared { emit(["event": "clear", "frame": name]) }
     if let realign = engine.consumeRealignEvent() {
       emit(["event": "realign", "frame": name, "drift": realign.driftPx])
@@ -116,10 +118,7 @@ while let line = readLine() {
     if let anchors = c.anchors {
       player.step(frame, c.name!, 0.1)
       let ok = player.engine.setCalibrationPoints(anchors.map { CalibrationPoint(normX: $0[0], normY: $0[1]) })
-      player.engine.beginReferenceCapture { _ in }
-      for _ in 0..<8 { player.step(frame, c.name!, 1.0 / 30) }
-      emit(["event": "armed", "ok": ok && player.engine.emptyReference != nil,
-        "anchors": player.engine.homography?.anchorPoints.map { [$0.normX, $0.normY] } ?? []])
+      precondition(ok, "Calibration rejected")
     }
     player.slowest = 0
     let before = player.clock

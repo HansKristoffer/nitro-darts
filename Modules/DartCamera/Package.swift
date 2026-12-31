@@ -72,6 +72,7 @@ let package = Package(
       resources: [
         .copy("Resources/DartTipDetector.mlmodelc"),
         .copy("Resources/DartArrival.bin"),
+        .copy("Resources/DartNumbers.bin"),
         .copy("Resources/BrioPose.json")
       ],
       cxxSettings: cxxSettings,

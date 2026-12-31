@@ -51,6 +51,15 @@ internal struct DartHomography: Sendable {
     self.anchorPoints = calibrationPoints
   }
 
+  /// The same board seen with its 20 moved clockwise by whole sectors.
+  func turned(bySectors sectors: Int) -> DartHomography? {
+    let angle = Double(sectors) * .pi / 10
+    let anchors = Self.canonicalWirePointsMm.compactMap { x, y in
+      boardToNorm(xMm: x * cos(angle) - y * sin(angle), yMm: x * sin(angle) + y * cos(angle))
+    }
+    return DartHomography(calibrationPoints: anchors.map { CalibrationPoint(normX: $0.normX, normY: $0.normY) })
+  }
+
   func normToBoard(normX: Double, normY: Double) -> (xMm: Double, yMm: Double)? {
     let m = normToMm
     let w = m[6] * normX + m[7] * normY + m[8]

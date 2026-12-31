@@ -19,7 +19,7 @@ export interface CameraPreviewPaneProps {
 
 /**
  * Keeps a single native `DartCameraSurface` mounted across all screens so the USB-C
- * webcam stays warm and never loses its calibration or 8-frame empty-board reference
+ * webcam stays warm and never loses its calibration or empty-board picture
  * when switching between Setup, Live Match, Leaderboard, and Calibration.
  */
 export function CameraPreviewPane({
@@ -149,16 +149,6 @@ export function CameraPreviewPane({
           {isCompact ? (
             <View className="flex flex-col gap-2 flex-1">
               <View className="flex flex-row gap-2">
-                <ActionButton
-                  size="sm"
-                  label={camera.stats.hasReference ? 'Recapture Empty' : 'Arm Empty'}
-                  variant={
-                    camera.stats.isCalibrated && !camera.stats.hasReference ? 'emerald' : 'secondary'
-                  }
-                  disabled={!camera.stats.isCalibrated}
-                  onPress={() => void camera.runCaptureReference()}
-                  className="flex-1"
-                />
                 <ActionButton
                   size="sm"
                   label="Detect Now"

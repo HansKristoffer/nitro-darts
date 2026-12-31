@@ -5,6 +5,7 @@ export {
   type DartCameraSurfaceProps,
 } from './DartCameraViewComponent'
 export type {
+  AutoCalibration,
   CalibrationPoint,
   CameraDebugStats,
   CameraDeviceInfo,

@@ -134,13 +134,13 @@ internal struct DartRingCalibration {
       board: ids.map(Self.centre))
   }
 
-  private func matches(_ h: DartHomography, tolerance: Double) -> [Int: Blob] {
+  private func matches(_ h: DartHomography, tolerance: Double, swapped: Bool = false) -> [Int: Blob] {
     var best = [Int: Blob]()
     var errors = [Int: Double]()
     for blob in blobs {
       guard let (x, y) = h.normToBoard(normX: blob.x / width, normY: blob.y / height) else { continue }
       let sector = (Int((atan2(x, -y) * 10 / .pi).rounded()) + 20) % 20
-      guard blob.red == (sector % 2 == 0) else { continue }
+      guard blob.red == (sector % 2 == (swapped ? 1 : 0)) else { continue }
       let id = sector + (hypot(x, y) < 135 ? 20 : 0)
       let (cx, cy) = Self.centre(id)
       let distance = hypot(cx - x, cy - y)
@@ -158,21 +158,36 @@ internal struct DartRingCalibration {
 
   /// Refines a known calibration seed against the 40 coloured scoring beds and
   /// returns both the fitted homography and how many beds matched tightly (<= 2.5 mm).
+  /// Players turn the number ring to spread wear. One step puts green under the
+  /// 20, so try the swapped colours when the usual ones do not fit.
   func refineWithQuality(_ seed: DartHomography) -> (homography: DartHomography, matchedBeds: Int)? {
+    return refine(seed, swapped: false) ?? refine(seed, swapped: true)
+  }
+
+  private func refine(_ seed: DartHomography, swapped: Bool) -> (homography: DartHomography, matchedBeds: Int)? {
     var h = seed
     for tolerance in [18.0, 7.0, 3.0] {
-      let beds = matches(h, tolerance: tolerance)
+      let beds = matches(h, tolerance: tolerance, swapped: swapped)
       guard beds.count >= 20, beds.keys.filter({ $0 < 20 }).count >= 8,
         beds.keys.filter({ $0 >= 20 }).count >= 8,
         let fitted = fit(beds)
       else { return nil }
       h = fitted
     }
-    let matchedBeds = matches(h, tolerance: 2.5).count
+    let matchedBeds = matches(h, tolerance: 2.5, swapped: swapped).count
     return (h, matchedBeds)
   }
 
+  /// A steep camera skews the ring, so four beds a quarter turn apart may not
+  /// lie a quarter turn apart in the picture. Try more directions until one fits.
   func automatic() -> DartHomography? {
+    for step in 0..<10 {
+      if let h = automatic(lean: Double(step) * .pi / 10) { return h }
+    }
+    return nil
+  }
+
+  private func automatic(lean: Double) -> DartHomography? {
     let greens = blobs.filter { !$0.red }
     var best: DartHomography?
     var bestCount = 0
@@ -195,7 +210,9 @@ internal struct DartRingCalibration {
           }
       }
       func candidates(_ sector: Int) -> [Blob] {
-        let (dx, dy) = Self.centre(sector)
+        let (cx, cy) = Self.centre(sector)
+        let dx = cx * cos(lean) - cy * sin(lean)
+        let dy = cx * sin(lean) + cy * cos(lean)
         func alignment(_ b: Blob) -> Double {
           let x = b.x - bull.x
           let y = b.y - bull.y
@@ -213,7 +230,7 @@ internal struct DartRingCalibration {
           for c in bottom {
             for d in left {
               guard let seed = fit([0: a, 5: b, 10: c, 15: d]),
-                let h = refine(seed)
+                let h = refine(seed, swapped: false)?.homography
               else { continue }
               let count = matches(h, tolerance: 2.5).count
               if count > bestCount && count >= 24 {

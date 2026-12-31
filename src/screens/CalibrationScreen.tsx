@@ -129,17 +129,21 @@ export function CalibrationScreen({
               detail={
                 camera.stats.isCalibrated
                   ? (camera.lastRealignNotice ?? 'Grid locked to board wires')
-                  : 'Choose 4-Wire or Auto Rings'
+                  : camera.stats.activeCameraIsExternal
+                    ? 'Looking for the board…'
+                    : 'Choose 4-Wire or Auto Rings'
               }
               done={camera.stats.isCalibrated}
             />
             <StepCheckRow
               stepNumber={3}
-              label="Empty Board Armed"
+              label="Empty Board Seen"
               detail={
                 camera.stats.hasReference
-                  ? 'Empty reference captured & watching'
-                  : 'Clear darts and tap Capture Empty Board'
+                  ? 'Watching for darts'
+                  : camera.stats.detectorState === 'clear_board'
+                    ? 'Pull the darts out to start'
+                    : 'Happens by itself after calibration'
               }
               done={camera.stats.hasReference}
             />
@@ -206,14 +210,6 @@ export function CalibrationScreen({
                 className="flex-1"
               />
             </View>
-
-            <ActionButton
-              label={camera.stats.hasReference ? 'Recapture Empty Board' : 'Capture Empty Board'}
-              icon="camera.metering.center.weighted"
-              variant={camera.stats.isCalibrated && !camera.stats.hasReference ? 'emerald' : 'secondary'}
-              disabled={!camera.stats.isCalibrated}
-              onPress={() => void camera.runCaptureReference()}
-            />
 
             <View className="flex flex-row items-center justify-between rounded-xl bg-surface border border-border px-3 py-2">
               <View className="flex-1">
@@ -363,6 +359,13 @@ export function CalibrationScreen({
                   }
                   variant={camera.lockControls ? 'active' : 'secondary'}
                   onPress={() => camera.setLockControls((v) => !v)}
+                />
+
+                <ActionButton
+                  size="sm"
+                  label="Use This View as Empty Board"
+                  disabled={!camera.stats.isCalibrated}
+                  onPress={() => void camera.runCaptureReference()}
                 />
 
                 <View className="flex flex-row gap-2">

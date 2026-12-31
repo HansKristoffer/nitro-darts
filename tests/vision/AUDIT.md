@@ -21,7 +21,7 @@ The hidden-dart replays start with DBULL and BULL, then leave a newly visible BU
 
 Each score keeps a marker, shaft bounds and a separate visibility flag. Both frame formats compare the shaft against the occupied and empty frames after registration. For nearly parallel replacements the tracker checks for a continuous stretch of the old flight returning to background. Retrieval triggers a scan against the empty board that excludes surviving shafts. Extra unexplained foreground can schedule another scan on the next calm frame.
 
-A manual turn change waits for the old tracked darts to leave and consumes their clear locally. A clear on an incomplete visit keeps the player active. Check the score after a fallen dart and use End Turn for intentional early retrieval. Completed visits and busts advance automatically.
+A manual turn change waits for the old tracked darts to leave and consumes their clear locally. A clear on an incomplete visit can be a fallen dart or an early retrieval, which look the same. The match screen gives the player 8 seconds to throw again before it passes the turn. That time is a guess to tune at the board: a next player who throws sooner scores for the previous one. Completed visits and busts advance automatically.
 
 ## Remaining device checks
 
@@ -82,6 +82,35 @@ Two networks look at each settled board:
 3. Only the tip network sees it: score it if the board was empty, since nothing hides a first dart.
 
 Both use the same confidence limit, 0.25. While a hand pulls darts, both have to agree. Shaft tracing scores only without a network, or when the tip network saw a dart within 12 mm. A clear dart scores after 0.15 s of calm. Changes over 3.5% of the board wait 1.2 s for a hand to leave. The empty board is photographed again when neither network sees a dart twice and the calibrated beds are in place. A shaft that cannot be placed sets `unread_dart`, and the app asks for the score.
+
+### No button for the empty board
+
+The engine used to look for an empty board once, 1.5 s after a restored calibration, and then waited for Capture Empty Board. It now looks twice a second until it finds one: the tip network sees no dart, the calibrated beds are in place, and two looks in a row match. Until then the state is `clear_board` (darts seen) or `needs_reference`. The manual capture remains under Advanced settings for a board the engine cannot recognise.
+
+- **Same accuracy without the button.** The full replay no longer captures anything by hand: all 81 camera sessions found their own empty board, with 2.26% errors as before.
+- **The tip network can be trusted here.** It saw darts in 5,664 of 5,676 photos that should have some, and none in 1,941 of 1,944 empty ones. In all 15 exceptions the label was wrong, not the network. It was trained on this dataset.
+- **A turned number ring** swaps red and green under the numbers. Three of 27 sessions have one, and the bed check refused them. It now accepts both.
+- **Set up with darts in the board** (`--fresh`, 399 starts, then hands pulling them): 2.69% errors, against 2.00% for the same visits with one setup per session. Two starts, one very dark and one against the light, found no empty board.
+- **Asking for 32 visible beds instead of 20** kept more hands out, but refused dark boards: 5.64% errors. A hand that slips in is replaced once it leaves.
+
+### Finding the 20
+
+Ring colours repeat every two sectors, so Auto Rings guessed that the 20 points up in the picture and asked for a tap. The office camera hangs upside down, which turned every score by 180°. `DartNumberRing` now compares the ring of numbers with 20 small averaged pictures (7.5 KB) in all 20 positions. If the best position does not clearly win, the app still asks for the tap.
+
+Judged on 459 pictures (27 sessions, 3 cameras, with and without darts), each turned six ways, with numbers averaged from the other sessions:
+
+| Pictures | 20 found | Wrong and sure |
+| --- | ---: | ---: |
+| As recorded | 2,754 of 2,754 | 0 |
+| Blurred | 2,754 of 2,754 | 0 |
+| 45% brightness | 2,754 of 2,754 | 0 |
+| Enlarged to 1080p | 2,754 of 2,754 | 0 |
+| Numbers painted over | asks every time | 0 |
+
+- These start from a known ring fit. Auto Rings has to find the rings first: 2,529 of 2,754, up from 2,140 now that it searches in more directions. A dart over the bull causes most of the rest. At 45% brightness it finds the rings in only 71.
+- The app also searches by itself with a USB-C camera. It sets the calibration only after two looks agree within 0.4% of the picture, and it never replaces one that still fits within 1%. The rules are tested in `src/darts/boardSearch.test.ts`, not on a live camera.
+- **"The 20 is nearest the camera" was not used.** Colours leave steps of 36°, so a camera more than 18° from 12 o'clock would pick the wrong number without noticing.
+- The numbers come from one board model, a Blade 6. Another typeface may need the tap.
 
 ### Tried and dropped
 

@@ -1,6 +1,7 @@
 import { Android, iOS } from 'nitro-core'
 import type { View } from 'nitro-ui-renderer/hybrids'
 import type {
+  AutoCalibration,
   CalibrationPoint,
   CameraDebugStats,
   DartHitEvent,
@@ -26,7 +27,9 @@ export declare class DartCameraView extends View {
 
   setCalibrationPoints(points: CalibrationPoint[]): boolean
   getCalibrationPoints(): CalibrationPoint[]
-  autoCalibrateBoard(): Promise<CalibrationPoint[]>
+  autoCalibrateBoard(): Promise<AutoCalibration>
+  /** Looks for the board without changing the calibration. */
+  locateBoard(): Promise<AutoCalibration>
   clearCalibration(): void
   captureReference(): Promise<boolean>
   detectNow(): Promise<boolean>

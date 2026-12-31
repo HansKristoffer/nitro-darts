@@ -36,8 +36,11 @@ class HybridDartCameraView private constructor(
 
   override fun getCalibrationPoints(): Array<CalibrationPoint> = emptyArray()
 
-  override fun autoCalibrateBoard(): Promise<Array<CalibrationPoint>> =
-    Promise.resolved(emptyArray())
+  override fun autoCalibrateBoard(): Promise<AutoCalibration> =
+    Promise.resolved(AutoCalibration(emptyArray(), false))
+
+  override fun locateBoard(): Promise<AutoCalibration> =
+    Promise.resolved(AutoCalibration(emptyArray(), false))
 
   override fun clearCalibration() {}
 

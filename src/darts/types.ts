@@ -113,6 +113,8 @@ export interface GameDart {
   readonly source: 'camera' | 'manual'
   readonly detected?: DartHitEvent
   readonly corrected: boolean
+  /** Counted as a miss because the turn ended without it. Undo takes it back. */
+  readonly assumed?: boolean
 }
 
 export interface TurnRecord {

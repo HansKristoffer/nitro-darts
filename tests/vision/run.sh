@@ -15,7 +15,7 @@ if [[ ${1:-} == --baseline ]]; then
   src=$work
   flags+=(-D LEGACY)
 else
-  flags+=("$src/DartArrivalModel.swift" "$src/DartArrivalDetector.swift" "$src/DartTipMatcher.swift" "$src/DartTraining.swift" "$src/DartFrameHistory.swift" "$src/DartPose.swift" "$src/DartRingCalibration.swift" "$src/DartTipDetector.swift")
+  flags+=("$src/DartArrivalModel.swift" "$src/DartArrivalDetector.swift" "$src/DartTipMatcher.swift" "$src/DartNumberRing.swift" "$src/DartTraining.swift" "$src/DartFrameHistory.swift" "$src/DartPose.swift" "$src/DartRingCalibration.swift" "$src/DartTipDetector.swift")
 fi
 swiftc "${flags[@]}" "$src"/Dart{FrameBuffer,Homography,BoardScorer,VisionResult,VisionEngine}.swift \
   tests/vision/{Types,RecoveryChecks,LearnedChecks,TrainingChecks,main}.swift -o "$work/replay"

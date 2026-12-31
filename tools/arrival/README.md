@@ -2,7 +2,9 @@
 
 A small network that compares the board before and after a throw and points at the tip that arrived. `DartArrivalModel.swift` runs it from `Modules/DartCamera/Resources/DartArrival.bin`. It needs no CoreML conversion, and the Linux replay runs the same code as the iPad.
 
-The shipped weights were trained on [dartscribe](https://huggingface.co/datasets/geforcefan/dartscribe) by geforcefan, licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+`board_numbers.py DATASET Modules/DartCamera/Resources/DartNumbers.bin` averages the 20 printed numbers that `DartNumberRing.swift` looks for. Run it again for a board with a different typeface.
+
+The shipped weights and numbers were made from [dartscribe](https://huggingface.co/datasets/geforcefan/dartscribe) by geforcefan, licensed [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 Train it again when the camera, darts or board change enough that the replay or the office board gets worse.
 

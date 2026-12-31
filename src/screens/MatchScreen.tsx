@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { device } from '@hanskristoffer/nitro-device'
 import { cn, Pressable } from '@hanskristoffer/nitro-kit'
 import dartArt from '~/assets/dart.png'
@@ -24,6 +24,9 @@ import { DARTS_PER_VISIT, type ScoreMultiplier } from '~/darts/visit'
 const needsReview = (dart: GameDart) =>
   dart.source === 'camera' && !dart.corrected && (dart.detected?.confidence ?? 1) < 0.7
 
+/** Long enough to throw again after a dart fell out, short enough not to hold up the next player. */
+const NEXT_PLAYER_SECONDS = 8
+
 export interface MatchScreenProps {
   snapshot: MatchSnapshot
   players: readonly Player[]
@@ -37,6 +40,10 @@ export interface MatchScreenProps {
     segment: number,
     multiplier: ScoreMultiplier
   ) => void
+  /** The darts were pulled, or fell out, before the turn was over. */
+  boardClearedEarly: boolean
+  onStillThrowing: () => void
+  onClearedTurnOver: () => void
   onAdvanceTurn: () => void
   onUndoDart: () => void
   onSaveEvalPhotoManual: (darts: readonly GameDart[], playerName: string) => void
@@ -63,6 +70,9 @@ export function MatchScreen({
   onOpenCalibration,
   onManualDart,
   onAdjustDart,
+  boardClearedEarly,
+  onStillThrowing,
+  onClearedTurnOver,
   onAdvanceTurn,
   onUndoDart,
   onSaveEvalPhotoManual,
@@ -76,7 +86,29 @@ export function MatchScreen({
     turnIndex: number | null
     slotIndex: number
   } | null>(null)
-  const [showManualPad, setShowManualPad] = useState<boolean>(!isCameraReady)
+  // Until someone picks, the keypad is there exactly when the camera is not.
+  const [manualPad, setManualPad] = useState<boolean | null>(null)
+  const showManualPad = manualPad ?? !isCameraReady
+
+  // Fixing a score holds the countdown, and the full time starts again afterwards.
+  const countingDown = boardClearedEarly && !editingTarget
+  const [secondsLeft, setSecondsLeft] = useState(NEXT_PLAYER_SECONDS)
+  const clearedTurnOverRef = useRef(onClearedTurnOver)
+  useEffect(() => {
+    clearedTurnOverRef.current = onClearedTurnOver
+  }, [onClearedTurnOver])
+  useEffect(() => {
+    if (!countingDown) return
+    setSecondsLeft(NEXT_PLAYER_SECONDS)
+    const endsAt = Date.now() + NEXT_PLAYER_SECONDS * 1000
+    const timer = setInterval(() => {
+      const left = Math.ceil((endsAt - Date.now()) / 1000)
+      if (left > 0) return setSecondsLeft(left)
+      clearInterval(timer)
+      clearedTurnOverRef.current()
+    }, 250)
+    return () => clearInterval(timer)
+  }, [countingDown])
 
   const playerMap = useMemo(() => {
     const map = new Map<string, Player>()
@@ -353,7 +385,7 @@ export function MatchScreen({
             disabled={snapshot.awaitingTurnAdvance}
             onPress={() => {
               device.selection()
-              setShowManualPad((v) => !v)
+              setManualPad(!showManualPad)
             }}
           />
           <ActionButton
@@ -857,6 +889,41 @@ export function MatchScreen({
                   }}
                 />
               </View>
+            ) : boardClearedEarly ? (
+              <View className="flex flex-col rounded-2xl px-4 py-3 gap-3 border bg-warning-soft border-warning">
+                <View className="flex flex-col gap-0.5">
+                  <Text numberOfLines={1} className="display-type text-[38px] text-warning">
+                    {editingTarget
+                      ? 'Next player when you are done'
+                      : `${nextPlayerDisplay.primary} in ${secondsLeft}`}
+                  </Text>
+                  <Text className="text-foreground text-xs">
+                    The board is empty. Darts that did not score count as misses.
+                  </Text>
+                </View>
+                <View className="flex flex-row gap-2">
+                  <ActionButton
+                    label="Still throwing"
+                    size="lg"
+                    className="flex-1"
+                    onPress={() => {
+                      device.selection()
+                      onStillThrowing()
+                    }}
+                  />
+                  <ActionButton
+                    label={`Next  →  ${nextPlayerDisplay.primary}`}
+                    variant="emerald"
+                    size="lg"
+                    className="flex-1"
+                    onPress={() => {
+                      device.impact('medium')
+                      setEditingTarget(null)
+                      onClearedTurnOver()
+                    }}
+                  />
+                </View>
+              </View>
             ) : snapshot.callout ? (
               <View
                 className={cn(
@@ -894,10 +961,10 @@ export function MatchScreen({
                     <Text numberOfLines={1} className="text-gold text-[32px] display-type">
                       +{snapshot.currentVisitTotal}
                     </Text>
-                    {!snapshot.awaitingTurnAdvance && snapshot.currentVisitDarts.length > 0 ? (
+                    {!snapshot.awaitingTurnAdvance && !boardClearedEarly ? (
                       <ActionButton
                         size="sm"
-                        label="End Turn"
+                        label={snapshot.currentVisitDarts.length > 0 ? 'End Turn' : 'Missed all 3'}
                         onPress={() => {
                           device.impact('light')
                           setEditingTarget(null)
@@ -1016,9 +1083,10 @@ export function MatchScreen({
                 subtitle="Tap a scored dart above to correct it."
                 onApply={(seg, mult) => {
                   device.impact('light')
+                  setManualPad(true)
                   onManualDart(seg, mult)
                 }}
-                onClose={() => setShowManualPad(false)}
+                onClose={() => setManualPad(false)}
               />
             ) : null}
 

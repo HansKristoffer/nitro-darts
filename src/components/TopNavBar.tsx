@@ -29,9 +29,13 @@ export function TopNavBar({
       ? 'USB-C ready'
       : 'Ready'
     : cameraStats.isCalibrated
-      ? 'Set reference'
+      ? cameraStats.detectorState === 'clear_board'
+        ? 'Pull darts'
+        : 'Finding board'
       : cameraPermission === 'authorized'
-        ? 'Calibrate'
+        ? cameraStats.activeCameraIsExternal
+          ? 'Finding board'
+          : 'Calibrate'
         : 'Manual'
   const tabs = [
     { id: 'play', label: 'New game', art: modeArt.x01 },

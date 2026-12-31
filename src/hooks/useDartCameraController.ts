@@ -8,6 +8,7 @@ import {
   type DartCameraView,
   type DartHitEvent,
 } from 'app-dartcamera'
+import { NEW_BOARD_SEARCH, stepBoardSearch } from '~/darts/boardSearch'
 import {
   loadCameraCalibration,
   loadTrainingCollectionPreference,
@@ -35,6 +36,10 @@ export const DEFAULT_CAMERA_STATS: CameraDebugStats = {
   isExposureLocked: false,
   isFocusLocked: false,
 }
+
+/** A restored calibration gets this long to match an empty board before the search starts over. */
+const RESTORED_BOARD_GRACE_MS = 10_000
+const BOARD_SEARCH_INTERVAL_MS = 2_000
 
 export interface DartCameraController {
   cameraRef: React.RefObject<DartCameraView | null>
@@ -100,7 +105,7 @@ export function useDartCameraController(): DartCameraController {
   const [stats, setStats] = useState<CameraDebugStats>(DEFAULT_CAMERA_STATS)
   const [cameraError, setCameraError] = useState<string | null>(null)
   const [statusMessage, setStatusMessage] = useState<string>(
-    'Connect your USB-C webcam, calibrate the 4 wires, then capture an empty board.'
+    'Connect your USB-C webcam. The app finds the board by itself.'
   )
 
   const [showOverlay, setShowOverlay] = useState<boolean>(true)
@@ -122,6 +127,7 @@ export function useDartCameraController(): DartCameraController {
   const [savedPhotoCount, setSavedPhotoCount] = useState<number>(0)
   const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null)
   const [lastRealignNotice, setLastRealignNotice] = useState<string | null>(null)
+  const [numbersUnreadable, setNumbersUnreadable] = useState(false)
   const [lastTapTest, setLastTapTest] = useState<DartHitEvent | null>(null)
 
   const lastSavedSignatureRef = useRef<string>('')
@@ -182,13 +188,13 @@ export function useDartCameraController(): DartCameraController {
       if (saved && cameraRef.current.setCalibrationPoints(saved.points)) {
         setLastRealignNotice('Restored saved calibration')
         setStatusMessage(
-          `Restored calibration for ${stats.activeCameraName}. Verify the grid or capture empty board.`
+          `Restored calibration for ${stats.activeCameraName}. Check that the grid sits on the wires.`
         )
         return
       }
     }
 
-    setStatusMessage('Calibrate the 4 wires for this camera, then capture an empty board.')
+    setStatusMessage('Tap Auto Rings to find the board.')
   }, [stats.activeCameraId, stats.activeCameraName, stats.isCalibrated])
 
   const selectCamera = useCallback((id: string) => {
@@ -374,7 +380,7 @@ export function useDartCameraController(): DartCameraController {
           setLastRealignNotice('Saved 4-wire calibration')
           showToast({
             title: 'Board calibrated',
-            description: 'Now capture an empty board to arm auto-scoring.',
+            description: 'Scoring starts once the board is empty.',
             variant: 'success',
           })
         }
@@ -382,7 +388,7 @@ export function useDartCameraController(): DartCameraController {
         setCalibrationDraft([])
         setStatusMessage(
           ok
-            ? '4-wire calibration applied! Verify the cyan grid, then tap Capture Empty Board.'
+            ? '4-wire calibration applied! Check that the cyan grid sits on the wires.'
             : 'Calibration failed (points too close or collinear). Try again.'
         )
         return
@@ -394,9 +400,8 @@ export function useDartCameraController(): DartCameraController {
           setStatusMessage('Tap inside the 20 scoring bed (between bull and double wire).')
           return
         }
-        // Auto Rings has 10-fold color symmetry (every 36° = 2 sectors).
-        const steps36 = ((Math.round(probe.angleDeg / 36) % 10) + 10) % 10
-        const deltaDeg = steps36 * 36
+        // One sector at a time: a turned number ring can put the 20 over either colour.
+        const deltaDeg = (((Math.round(probe.angleDeg / 18) % 20) + 20) % 20) * 18
         const currentAnchors = cameraRef.current.getCalibrationPoints()
         let finalAnchors = currentAnchors
         if (deltaDeg !== 0) {
@@ -422,11 +427,11 @@ export function useDartCameraController(): DartCameraController {
           deltaDeg === 0 ? 'Auto-ring oriented (0°)' : `Auto-ring oriented (+${deltaDeg}°)`
         )
         setStatusMessage(
-          `Orientation locked (${verified.label})! Now tap Capture Empty Board.`
+          `Orientation locked (${verified.label})! Check that the cyan grid sits on the wires.`
         )
         showToast({
           title: `20 locked (${verified.label})`,
-          description: 'Now tap Capture Empty Board to arm auto-scoring.',
+          description: 'Scoring starts once the board is empty.',
           variant: 'success',
           durationMs: 2400,
         })
@@ -471,7 +476,7 @@ export function useDartCameraController(): DartCameraController {
 
   const cancelOrient20 = useCallback(() => {
     setOrienting20(false)
-    setStatusMessage('Using this orientation for this session only. Verify the grid before capturing.')
+    setStatusMessage('Using this orientation for this session only. Check the grid before you play.')
   }, [])
 
   const runAutoCalibrate = useCallback(async () => {
@@ -481,23 +486,88 @@ export function useDartCameraController(): DartCameraController {
     setCalibrationDraft([])
     setStatusMessage('Scanning red & green scoring rings...')
     try {
-      const pts = await cameraRef.current.autoCalibrateBoard()
-      if (pts.length === 4) {
+      const { points, foundTwenty } = await cameraRef.current.autoCalibrateBoard()
+      if (points.length === 4 && foundTwenty) {
+        setLastTapTest(null)
+        saveCameraCalibration({
+          cameraId: stats.activeCameraId,
+          cameraName: stats.activeCameraName,
+          points,
+        })
+        setLastRealignNotice('Rings and numbers found')
+        setStatusMessage('Board found! Check that the cyan grid sits on the wires.')
+        showToast({
+          title: 'Board calibrated',
+          description: 'Scoring starts once the board is empty.',
+          variant: 'success',
+        })
+      } else if (points.length === 4) {
         setLastTapTest(null)
         setOrienting20(true)
         setLastRealignNotice('Rings locked — tap 20 to orient')
         setStatusMessage(
-          'Rings locked! Tap anywhere inside the 20 bed to set board orientation.'
+          'Rings locked, but the numbers are hard to read. Tap anywhere inside the 20 bed.'
         )
       } else {
         setStatusMessage(
-          'Could not auto-detect all rings. Use 4-Wire to tap the 4 wire edges.'
+          'Could not find the board. Pull any darts out and try again, or use 4-Wire.'
         )
       }
     } catch (err) {
       setStatusMessage(`Auto-calibrate error: ${String(err)}`)
     }
-  }, [])
+  }, [stats.activeCameraId, stats.activeCameraName])
+
+  // Find the board without anyone asking. The iPad's own camera is left out: it is
+  // held in a hand, and calibrating it stays a choice.
+  const searchingForBoard =
+    permission === 'authorized' && stats.activeCameraIsExternal && stats.resolutionWidth > 0 &&
+    !calibrating && !orienting20 && !stats.hasReference &&
+    (!stats.isCalibrated || (autoRealignEnabled && stats.detectorState === 'needs_reference'))
+
+  useEffect(() => {
+    if (!searchingForBoard) return
+    let active = true
+    let search = NEW_BOARD_SEARCH
+    let timer: ReturnType<typeof setTimeout>
+    const look = async () => {
+      const view = cameraRef.current
+      if (view) {
+        try {
+          const found = await view.locateBoard()
+          if (!active) return
+          const step = stepBoardSearch(search, found, view.getCalibrationPoints())
+          search = step.search
+          setNumbersUnreadable(search.unreadable >= 3)
+          if (step.apply && view.setCalibrationPoints(found.points)) {
+            const refined = view.getCalibrationPoints()
+            saveCameraCalibration({
+              cameraId: stats.activeCameraId,
+              cameraName: stats.activeCameraName,
+              points: refined.length === 4 ? refined : found.points,
+            })
+            setLastRealignNotice('Rings and numbers found')
+            setStatusMessage('Board found! Check that the cyan grid sits on the wires.')
+            showToast({
+              title: 'Board found',
+              description: 'Scoring starts once the board is empty.',
+              variant: 'success',
+            })
+          }
+        } catch (err) {
+          if (active) setCameraError(String(err))
+          return
+        }
+      }
+      timer = setTimeout(look, BOARD_SEARCH_INTERVAL_MS)
+    }
+    timer = setTimeout(look, stats.isCalibrated ? RESTORED_BOARD_GRACE_MS : 1_000)
+    return () => {
+      active = false
+      clearTimeout(timer)
+      setNumbersUnreadable(false)
+    }
+  }, [searchingForBoard, stats.isCalibrated, stats.activeCameraId, stats.activeCameraName])
 
   const runCaptureReference = useCallback(async (): Promise<boolean> => {
     if (!cameraRef.current) return false
@@ -528,11 +598,11 @@ export function useDartCameraController(): DartCameraController {
     try {
       const found = await cameraRef.current.detectNow()
       if (!found) {
-        const msg = 'No new dart found. Try Recapture Empty Board or lower Diff Threshold.'
+        const msg = 'No new dart found. Enter it by hand, or lower Diff Threshold.'
         setStatusMessage(msg)
         showToast({
           title: 'No dart detected',
-          description: 'Try Recapture Empty Board or lower Diff Threshold.',
+          description: 'Enter it by hand, or lower Diff Threshold.',
           variant: 'default',
           durationMs: 2400,
         })
@@ -569,6 +639,18 @@ export function useDartCameraController(): DartCameraController {
     setCameraError(msg)
   }, [])
 
+  // The engine takes the empty-board picture itself as soon as it sees no darts.
+  const waitingForEmptyBoard =
+    stats.isCalibrated && !stats.hasReference && !orienting20 && !calibrating && stats.detectorState !== 'capturing_ref'
+  const emptyBoardMessage =
+    stats.detectorState === 'clear_board'
+      ? 'Pull the darts out. Scoring starts by itself.'
+      : 'Looking for the empty board. Keep the light on and stay out of view.'
+
+  const searchMessage = numbersUnreadable
+    ? 'Found the board, but the numbers are hard to read. Tap Auto Rings, then the 20.'
+    : 'Looking for the board. Pull the darts out, keep the light on and stay out of view.'
+
   const isReadyForAutoPlay = permission === 'authorized' && !orienting20 && !calibrating && stats.isCalibrated && stats.hasReference
 
   return {
@@ -580,7 +662,11 @@ export function useDartCameraController(): DartCameraController {
     refreshCameras,
     stats,
     cameraError,
-    statusMessage,
+    statusMessage: waitingForEmptyBoard
+      ? emptyBoardMessage
+      : searchingForBoard
+        ? searchMessage
+        : statusMessage,
     showOverlay,
     setShowOverlay,
     autoDetectPref,
